@@ -15,5 +15,21 @@ REQUIRE_FAIL2BAN=yes
 # Warn when / is at least this % full.
 DISK_WARN_PCT=85
 
-# Days of daily reports to keep in /var/log/security-audit.
+# Days of reports to keep in /var/log/security-audit.
 KEEP_DAYS=30
+
+# Listening sockets to leave out of the change tracking, for noisy ones such as random
+# UDP ports. Space-separated proto:port:process entries; port OR process may be '*'.
+# Every entry hides sockets from the audit, so keep them as narrow as you can.
+# Example: IGNORE_LISTEN="udp:68:dhclient udp:*:tailscaled"
+IGNORE_LISTEN=""
+
+# Docker ports that may be published on all interfaces (Docker bypasses UFW).
+# Any other publicly published container port raises a warning.
+# Example: DOCKER_PUBLIC_PORTS_OK="80 443"
+DOCKER_PUBLIC_PORTS_OK=""
+
+# Dead-man's switch: URL pinged after every complete run whose Telegram message was delivered,
+# e.g. a healthchecks.io check with a 1-day period. It alerts you if the audit stops running.
+# Example: HEALTHCHECK_URL="https://hc-ping.com/your-uuid"
+HEALTHCHECK_URL=""

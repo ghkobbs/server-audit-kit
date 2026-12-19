@@ -18,7 +18,7 @@ say() { echo "==> $*"; }
 
 [ "$(id -u)" = 0 ] || { echo "Run as root (sudo ./install.sh)" >&2; exit 1; }
 [ -f /etc/debian_version ] || { echo "Only Ubuntu/Debian is supported" >&2; exit 1; }
-for c in systemctl journalctl sshd ssh-keygen ss curl apt; do
+for c in systemctl journalctl sshd ssh-keygen ss curl apt flock findmnt; do
   command -v "$c" >/dev/null || { echo "Missing required command: $c" >&2; exit 1; }
 done
 bash -n src/security-audit
@@ -69,13 +69,14 @@ if [ $BASELINE = 1 ]; then
   else
     say "Recording baseline (about 20 seconds)"
   fi
-  run systemctl start security-audit.service
+  # The unit exits non-zero when Telegram is unreachable; report that instead of aborting here.
+  run systemctl start security-audit.service || true
   if [ $DRY = 0 ]; then
+    cat /var/lib/security-audit/status 2>/dev/null || true
     if systemctl is-failed --quiet security-audit.service; then
+      journalctl -u security-audit.service --since "-5 min" --no-pager -o cat | tail -n 5 >&2 || true
       echo "Audit run FAILED. Check: journalctl -u security-audit.service" >&2; exit 1
     fi
-    cat /var/lib/security-audit/status
-    journalctl -u security-audit.service --since "-2 min" --no-pager -o cat | grep -i 'telegram send failed' >&2 || true
   fi
 fi
 
