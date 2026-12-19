@@ -1,0 +1,2 @@
+#!/bin/sh
+[ -r /var/lib/security-audit/status ] && { echo; cat /var/lib/security-audit/status; }

@@ -1,0 +1,19 @@
+# /etc/security-audit/audit.conf: per-server settings for server-audit-kit.
+# The installer creates this file once and never overwrites it.
+
+# Name shown in Telegram messages (default: the server's hostname).
+SERVER_LABEL=""
+
+# Space-separated files that must exist; a warning is raised if one goes missing.
+# Example: REQUIRED_FILES="/etc/cloud/cloud.cfg.d/99-skip-bootcmd.cfg"
+REQUIRED_FILES=""
+
+# Warn if UFW or fail2ban is not running (yes/no).
+REQUIRE_UFW=yes
+REQUIRE_FAIL2BAN=yes
+
+# Warn when / is at least this % full.
+DISK_WARN_PCT=85
+
+# Days of daily reports to keep in /var/log/security-audit.
+KEEP_DAYS=30
