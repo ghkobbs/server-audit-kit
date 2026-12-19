@@ -1,0 +1,51 @@
+#!/bin/bash
+# server-audit-kit: Telegram alert for every successful SSH login (opt-in: LOGIN_ALERTS=yes).
+# Follows sshd's journal and changes nothing on the system. Each alert has the user, source IP,
+# auth method, key fingerprint and time. Alerts are sent in the background, so a slow or
+# unreachable Telegram never delays anything; an alert that fails to send is logged and lost.
+set -u
+export LC_ALL=C TZ=UTC PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CONF_DIR=${CONF_DIR:-/etc/security-audit}
+SERVER_LABEL=""
+LOGIN_ALERTS=no
+# shellcheck disable=SC1091
+[ -r "$CONF_DIR/audit.conf" ] && . "$CONF_DIR/audit.conf"
+# Exit 0 (not a failure), so systemd does not keep restarting a disabled service.
+[ "$LOGIN_ALERTS" = yes ] || { echo "LOGIN_ALERTS is not yes in $CONF_DIR/audit.conf; exiting"; exit 0; }
+
+TELEGRAM_BOT_TOKEN=""; TELEGRAM_CHAT_ID=""
+# shellcheck disable=SC1091
+[ -r "$CONF_DIR/telegram.env" ] && . "$CONF_DIR/telegram.env"
+if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+  echo "no Telegram config in $CONF_DIR/telegram.env; exiting"; exit 0
+fi
+HOST=${SERVER_LABEL:-$(hostname)}
+
+send() {
+  local code
+  # token passed via stdin config so it never appears in the process list
+  code=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" |
+    curl -sS --max-time 20 --retry 2 -o /dev/null -w '%{http_code}' -K - \
+      --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1")
+  [ "$code" = 200 ] || echo "telegram send failed (HTTP ${code:-none})" >&2
+}
+
+# short-iso line, e.g.:
+#   2026-12-19T20:41:02+0000 web-1 sshd-session[812]: Accepted publickey for alice from 203.0.113.7 port 50522 ssh2: ED25519 SHA256:abc...
+re='^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9:]{8})[^ ]* [^ ]+ [^ ]+: Accepted ([^ ]+) for (.+) from ([^ ]+) port [0-9]+( ssh2)?(: ([^ ]+) ([^ ]+))?'
+
+echo "watching SSH logins on $HOST"
+# Ubuntu/Debian log to ssh.service, other systems to sshd.service; matching both is harmless.
+journalctl -f -n 0 -o short-iso --no-pager -u ssh.service -u sshd.service |
+while IFS= read -r line; do
+  [[ $line =~ $re ]] || continue
+  method=${BASH_REMATCH[3]} user=${BASH_REMATCH[4]} ip=${BASH_REMATCH[5]}
+  keytype=${BASH_REMATCH[8]} fp=${BASH_REMATCH[9]}
+  send "🔐 $HOST: $user logged in from $ip
+$method${fp:+ ($keytype $fp)} · ${BASH_REMATCH[1]} ${BASH_REMATCH[2]} UTC" &
+done
+
+# journalctl only stops if something is wrong; fail so systemd restarts us.
+echo "journalctl stopped unexpectedly" >&2
+exit 1

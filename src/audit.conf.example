@@ -29,6 +29,10 @@ IGNORE_LISTEN=""
 # Example: DOCKER_PUBLIC_PORTS_OK="80 443"
 DOCKER_PUBLIC_PORTS_OK=""
 
+# Send a Telegram alert on every successful SSH login (user, source IP, method, key, time).
+# Unlike the daily summary, these alerts DO contain IPs. Re-run install.sh after changing.
+LOGIN_ALERTS=no
+
 # Dead-man's switch: URL pinged after every complete run whose Telegram message was delivered,
 # e.g. a healthchecks.io check with a 1-day period. It alerts you if the audit stops running.
 # Example: HEALTHCHECK_URL="https://hc-ping.com/your-uuid"

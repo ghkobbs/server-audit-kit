@@ -22,12 +22,15 @@ for c in systemctl journalctl sshd ssh-keygen ss curl apt flock findmnt; do
   command -v "$c" >/dev/null || { echo "Missing required command: $c" >&2; exit 1; }
 done
 bash -n src/security-audit
+bash -n src/security-login-alert
 
 [ $DRY = 1 ] && say "DRY RUN: nothing will be changed"
 
 say "Installing files"
 run install -o root -g root -m 700 src/security-audit /usr/local/sbin/security-audit
-run install -o root -g root -m 644 src/security-audit.service src/security-audit.timer /etc/systemd/system/
+run install -o root -g root -m 700 src/security-login-alert /usr/local/sbin/security-login-alert
+run install -o root -g root -m 644 src/security-audit.service src/security-audit.timer \
+  src/security-login-alert.service /etc/systemd/system/
 run install -o root -g root -m 755 src/99-security-audit /etc/update-motd.d/99-security-audit
 run install -d -o root -g root -m 700 /etc/security-audit
 
@@ -62,6 +65,21 @@ fi
 say "Enabling daily timer"
 run systemctl daemon-reload
 run systemctl enable --now security-audit.timer
+
+# SSH login alerts follow LOGIN_ALERTS in audit.conf (default: off).
+LOGIN_ALERTS=$( [ -r /etc/security-audit/audit.conf ] && . /etc/security-audit/audit.conf >/dev/null 2>&1; echo "${LOGIN_ALERTS:-no}" )
+if [ "$LOGIN_ALERTS" = yes ]; then
+  if [ -f "$TG" ] || [ $DRY = 1 ]; then
+    say "Enabling SSH login alerts"
+    run systemctl enable security-login-alert.service
+    run systemctl restart security-login-alert.service   # restart picks up an updated script
+  else
+    say "LOGIN_ALERTS=yes but no Telegram config; login alerts not started"
+  fi
+elif systemctl is-enabled --quiet security-login-alert.service 2>/dev/null; then
+  say "Disabling SSH login alerts (LOGIN_ALERTS is not yes)"
+  run systemctl disable --now security-login-alert.service
+fi
 
 if [ $BASELINE = 1 ]; then
   if [ -f /var/lib/security-audit/last.state ]; then

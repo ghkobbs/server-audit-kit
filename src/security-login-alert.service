@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram alert on every SSH login (server-audit-kit)
+After=network-online.target systemd-journald.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/security-login-alert
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
