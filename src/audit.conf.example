@@ -1,5 +1,9 @@
 # /etc/security-audit/audit.conf: per-server settings for server-audit-kit.
 # The installer creates this file once and never overwrites it.
+#
+# In the repo this is only a TEMPLATE (src/audit.conf.example). Editing it does not change
+# servers that are already installed: edit /etc/security-audit/audit.conf on the server, then run
+#   cd ~/server-audit-kit && sudo ./install.sh --no-baseline
 
 # Name shown in Telegram messages (default: the server's hostname).
 SERVER_LABEL=""

@@ -39,7 +39,41 @@ sudo ./install.sh             # prompts for bot token (hidden) + chat ID, then r
 
 You'll get a ✅ `baseline recorded` message. From the next day you get a daily report.
 
-Optional per-server settings live in `/etc/security-audit/audit.conf`: a display name, files that must exist, UFW/fail2ban requirements, listening sockets to ignore, allowed public Docker ports and a healthcheck URL. See `src/audit.conf.example` for new options; existing servers keep their file and use the defaults. The installer creates this file once and never overwrites it.
+To change what a server checks or turn on login alerts, see [Settings](#settings).
+
+## Settings
+
+Each server has its own settings file: **`/etc/security-audit/audit.conf` on the server**.
+
+> **Don't edit `src/audit.conf.example` in the repo to change a server.** That file is only a template. The installer copies it once, on a server's first install, and never touches the server's file again. Changes to the template only affect servers installed after the change.
+
+Edit it on the server (it's readable only by root):
+
+```bash
+sudo nano /etc/security-audit/audit.conf
+cd ~/server-audit-kit && sudo ./install.sh --no-baseline    # apply
+```
+
+Re-running the installer after an edit always applies it. Only `LOGIN_ALERTS` strictly needs that; every other setting is read fresh on the next daily run. To run the audit right away instead of waiting for 07:00 UTC: `sudo systemctl start security-audit`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SERVER_LABEL` | the hostname | Name shown at the start of every Telegram message. |
+| `LOGIN_ALERTS` | `no` | `yes` sends a Telegram alert on every successful SSH login (user, IP, method, key, time). Re-run the installer after changing it. See [SSH login alerts](#ssh-login-alerts). |
+| `REQUIRED_FILES` | empty | Space-separated paths that must exist, e.g. `"/etc/cloud/cloud.cfg.d/99-skip-bootcmd.cfg"`. A missing one raises a warning. |
+| `REQUIRE_UFW` | `yes` | Warn if the UFW firewall isn't active. Set `no` on servers that use another firewall. |
+| `REQUIRE_FAIL2BAN` | `yes` | Warn if fail2ban isn't running or its sshd jail isn't watching SSH logins. |
+| `DISK_WARN_PCT` | `85` | Warn when `/` is at least this % full. |
+| `KEEP_DAYS` | `30` | Days of reports to keep in `/var/log/security-audit`. |
+| `IGNORE_LISTEN` | empty | Listening sockets to leave out of change tracking, for noisy ones like random UDP ports. Space-separated `proto:port:process` entries; port or process may be `*`, e.g. `"udp:68:dhclient udp:*:tailscaled"`. Each entry hides sockets from the audit, so keep them narrow. |
+| `DOCKER_PUBLIC_PORTS_OK` | empty | Docker ports allowed on all interfaces, e.g. `"80 443"`. Any other publicly published container port raises a warning, because Docker bypasses UFW. |
+| `HEALTHCHECK_URL` | empty | URL pinged after every complete run, e.g. a [healthchecks.io](https://healthchecks.io) check with a 1-day period. Alerts you if a server stops reporting. |
+
+**Servers installed before a setting existed** don't have that line in their file. They use the default shown above; to change it, add the line yourself, e.g. `echo 'LOGIN_ALERTS=yes' | sudo tee -a /etc/security-audit/audit.conf`.
+
+Changing `IGNORE_LISTEN` changes what's tracked, so the next report shows a one-time change in `listening-ports`.
+
+The Telegram token and chat ID are kept separately in `/etc/security-audit/telegram.env` (root only). The installer asks for them on first install; to change them later, edit that file.
 
 ## Update all servers
 
@@ -53,7 +87,7 @@ Re-running keeps the config, the Telegram token and the baseline.
 
 ## SSH login alerts
 
-Off by default. To turn them on for a server, set `LOGIN_ALERTS=yes` in `/etc/security-audit/audit.conf` (add the line if your file is older than this option), then run `sudo ./install.sh`. You then get a message like:
+Off by default. To turn them on for a server, set `LOGIN_ALERTS=yes` in the server's `/etc/security-audit/audit.conf` (see [Settings](#settings)), then run `sudo ./install.sh --no-baseline`. The installer should print `==> Enabling SSH login alerts`. You then get a message like:
 
 ```
 🔐 web-1: alice logged in from 203.0.113.7
