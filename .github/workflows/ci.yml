@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -S warning -x -P src/lib \
+            src/security-audit src/security-login-alert src/lib/common.sh src/99-security-audit \
+            install.sh uninstall.sh collector/install-collector.sh packaging/build-deb.sh \
+            tests/run-tests.sh tests/matrix.sh tests/deb-test.sh
+
+  collector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: collector unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:20.04", "ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: end-to-end tests on ${{ matrix.image }}
+        run: docker run --rm -v "$PWD:/src:ro" "${{ matrix.image }}" bash /src/tests/run-tests.sh
+
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and test the .deb
+        run: docker run --rm -v "$PWD:/src:ro" debian:12 bash /src/tests/deb-test.sh
+      - name: build the .deb artifact
+        run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-audit-kit-deb
+          path: dist/*.deb
