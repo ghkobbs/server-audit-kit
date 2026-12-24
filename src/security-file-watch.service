@@ -1,0 +1,10 @@
+[Unit]
+Description=Alert on changes to security-critical files (server-audit-kit)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/security-audit filewatch
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only

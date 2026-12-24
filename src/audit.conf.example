@@ -1,13 +1,30 @@
 # /etc/security-audit/audit.conf: per-server settings for server-audit-kit.
-# The installer creates this file once and never overwrites it.
+# The installer creates this file once and never overwrites it, unless the repo has a
+# configs/<hostname>.conf for this server (then that file is installed on every run).
 #
 # In the repo this is only a TEMPLATE (src/audit.conf.example). Editing it does not change
 # servers that are already installed: edit /etc/security-audit/audit.conf on the server, then run
-#   cd ~/server-audit-kit && sudo ./install.sh --no-baseline
+#   sudo security-audit apply
+# Every setting has a default, so lines can be left out. Times and hours are UTC.
 
-# Name shown in Telegram messages (default: the server's hostname).
+# ---------- General ----------
+# Name shown in messages (default: the server's hostname).
 SERVER_LABEL=""
 
+# manual: a change stays flagged until you accept it with `sudo security-audit ack`.
+# auto:   a change is reported once, and the next run compares against the new state.
+ACK_MODE=manual
+
+# Days of reports to keep in /var/log/security-audit.
+KEEP_DAYS=30
+
+# Silence info and warning messages during these hours, e.g. "22-07". Critical alerts still ring.
+QUIET_HOURS=""
+
+# Weekday (Mon..Sun) whose daily message includes a 7-day summary; "" turns it off.
+DIGEST_DAY=Mon
+
+# ---------- Checks ----------
 # Space-separated files that must exist; a warning is raised if one goes missing.
 # Example: REQUIRED_FILES="/etc/cloud/cloud.cfg.d/99-skip-bootcmd.cfg"
 REQUIRED_FILES=""
@@ -19,8 +36,8 @@ REQUIRE_FAIL2BAN=yes
 # Warn when / is at least this % full.
 DISK_WARN_PCT=85
 
-# Days of reports to keep in /var/log/security-audit.
-KEEP_DAYS=30
+# Check installed programs against their packages (dpkg --verify) to catch tampering.
+VERIFY_PACKAGES=yes
 
 # Listening sockets to leave out of the change tracking, for noisy ones such as random
 # UDP ports. Space-separated proto:port:process entries; port OR process may be '*'.
@@ -33,11 +50,48 @@ IGNORE_LISTEN=""
 # Example: DOCKER_PUBLIC_PORTS_OK="80 443"
 DOCKER_PUBLIC_PORTS_OK=""
 
-# Send a Telegram alert on every successful SSH login (user, source IP, method, key, time).
-# Unlike the daily summary, these alerts DO contain IPs. Re-run install.sh after changing.
-LOGIN_ALERTS=no
+# Web roots to watch for new script files (web shells), e.g. "/var/www".
+WEB_ROOTS=""
 
-# Dead-man's switch: URL pinged after every complete run whose Telegram message was delivered,
+# TLS certificates to check for expiry: "auto" finds Let's Encrypt certificates; add file paths.
+# TLS_HOSTS checks live endpoints, e.g. "example.com:443 api.example.com:443".
+TLS_CERTS=auto
+TLS_HOSTS=""
+TLS_WARN_DAYS=21
+
+# Extra tools, run during the daily audit if installed (apt install lynis rkhunter chkrootkit).
+# rkhunter needs its database first: sudo rkhunter --propupd
+LYNIS=no
+RKHUNTER=no
+CHKROOTKIT=no
+
+# ---------- Real-time alerts ----------
+# Alert on every successful SSH login (user, source IP, method, key, time) and account activity.
+# Unlike the daily summary, these alerts DO contain IPs. Run `sudo security-audit apply` after changing.
+LOGIN_ALERTS=no
+# Flag logins from an IP this user has never logged in from.
+ALERT_NEW_IP=yes
+# Usual login hours, e.g. "07-20"; logins outside them are flagged. "" turns it off.
+ALERT_HOURS=""
+# Alert when this many SSH logins fail within 10 minutes (0 turns it off).
+ALERT_FAILED_BURST=50
+# Alert on users/groups being created, deleted or changed, and on password changes.
+ALERT_USER_CHANGES=yes
+# Alert on every sudo and su use. Failed or unauthorised sudo is always alerted.
+# Note: the alert includes the command line, which can contain secrets.
+ALERT_SUDO=no
+
+# Watch passwd/shadow/group, sudoers, sshd config, authorized_keys, cron, PAM and systemd units in
+# real time, and alert within seconds of a change. Run `sudo security-audit apply` after changing.
+FILE_WATCH=no
+
+# ---------- Fleet (used by the collector, see collector/README.md) ----------
+# Public address the collector should port-scan (default: the address the report came from).
+PUBLIC_ADDRESS=""
+# Ports that may be reachable from outside; any other open port found by the scan is alerted.
+PUBLIC_PORTS_OK="22"
+
+# Dead-man's switch: URL pinged after every complete run whose notification was delivered,
 # e.g. a healthchecks.io check with a 1-day period. It alerts you if the audit stops running.
 # Example: HEALTHCHECK_URL="https://hc-ping.com/your-uuid"
 HEALTHCHECK_URL=""

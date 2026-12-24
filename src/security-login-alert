@@ -1,49 +1,145 @@
 #!/bin/bash
-# server-audit-kit: Telegram alert for every successful SSH login (opt-in: LOGIN_ALERTS=yes).
-# Follows sshd's journal and changes nothing on the system. Each alert has the user, source IP,
-# auth method, key fingerprint and time. Alerts are sent in the background, so a slow or
-# unreachable Telegram never delays anything; an alert that fails to send is logged and lost.
+# server-audit-kit: real-time alerts (opt-in: LOGIN_ALERTS=yes in audit.conf).
+# Follows the journal and changes nothing on the system. It alerts on:
+#   - every successful SSH login: user, source IP, auth method, key fingerprint, time, flagged when
+#     it is root, a system account, a first-seen IP for that user, or outside ALERT_HOURS
+#   - bursts of failed SSH logins (ALERT_FAILED_BURST within 10 minutes)
+#   - users/groups created, deleted or changed and passwords changed (ALERT_USER_CHANGES)
+#   - sudo by someone not in sudoers, failed sudo passwords; every sudo/su use with ALERT_SUDO=yes
+# Alerts are sent in the background, so nothing ever waits on the network; an alert that fails to
+# send is logged (journalctl -u security-login-alert) and lost.
 set -u
 export LC_ALL=C TZ=UTC PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-CONF_DIR=${CONF_DIR:-/etc/security-audit}
-SERVER_LABEL=""
-LOGIN_ALERTS=no
-# shellcheck disable=SC1091
-[ -r "$CONF_DIR/audit.conf" ] && . "$CONF_DIR/audit.conf"
+SELF=$(readlink -f "$0"); SELF_DIR=${SELF%/*}
+for KIT_LIB_DIR in "${KIT_LIB_DIR:-}" "$SELF_DIR/../lib/server-audit-kit" "$SELF_DIR/lib"; do
+  [ -n "$KIT_LIB_DIR" ] && [ -r "$KIT_LIB_DIR/common.sh" ] && break
+done
+# shellcheck source=src/lib/common.sh
+. "$KIT_LIB_DIR/common.sh" 2>/dev/null || { echo "security-login-alert: library common.sh not found" >&2; exit 1; }
+
+STATE=${STATE_DIRECTORY:-/var/lib/security-login-alert}
+SEEN=$STATE/seen-ips
+WINDOW=600
+
+kit_load_config
 # Exit 0 (not a failure), so systemd does not keep restarting a disabled service.
 [ "$LOGIN_ALERTS" = yes ] || { echo "LOGIN_ALERTS is not yes in $CONF_DIR/audit.conf; exiting"; exit 0; }
+kit_load_secrets
+[ -n "$(kit_channels)" ] || { echo "no notification channel configured in $CONF_DIR; exiting"; exit 0; }
+mkdir -p "$STATE"
 
-TELEGRAM_BOT_TOKEN=""; TELEGRAM_CHAT_ID=""
-# shellcheck disable=SC1091
-[ -r "$CONF_DIR/telegram.env" ] && . "$CONF_DIR/telegram.env"
-if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-  echo "no Telegram config in $CONF_DIR/telegram.env; exiting"; exit 0
+IDENTS="sshd sshd-session sudo su useradd usermod userdel groupadd groupmod groupdel gpasswd passwd chpasswd chage"
+
+send() { notify "$1" "$2" >/dev/null & }
+
+# Seed the first-seen list from recent history, so enabling this does not flag every known IP.
+if [ ! -f "$SEEN" ]; then
+  journalctl -t sshd -t sshd-session --since "-30 days" --no-pager -o cat 2>/dev/null |
+    sed -nE 's/^Accepted [^ ]+ for (.+) from ([^ ]+) port .*/\1 \2/p' | sort -u > "$SEEN"
 fi
-HOST=${SERVER_LABEL:-$(hostname)}
 
-send() {
-  local code
-  # token passed via stdin config so it never appears in the process list
-  code=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" |
-    curl -sS --max-time 20 --retry 2 -o /dev/null -w '%{http_code}' -K - \
-      --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1")
-  [ "$code" = 200 ] || echo "telegram send failed (HTTP ${code:-none})" >&2
+# short-iso line: 2026-12-19T20:41:02+0000 web-1 sshd-session[812]: MESSAGE
+line_re='^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9:]{8})[^ ]* [^ ]+ ([^ []+)(\[[0-9]+\])?: (.*)$'
+acc_re='^Accepted ([^ ]+) for (.+) from ([^ ]+) port [0-9]+( ssh2)?(: ([^ ]+) ([^ ]+))?'
+fail_re='^(Failed (password|publickey) for|Invalid user)'
+
+FAILS=(); LAST_BURST=0
+USERBUF=""; USERBUF_T=0; USERBUF_LEVEL=warn
+
+flush_users() {
+  [ -n "$USERBUF" ] || return 0
+  send "$USERBUF_LEVEL" "👤 $HOST: account changes$USERBUF"
+  USERBUF=""; USERBUF_LEVEL=warn
 }
 
-# short-iso line, e.g.:
-#   2026-12-19T20:41:02+0000 web-1 sshd-session[812]: Accepted publickey for alice from 203.0.113.7 port 50522 ssh2: ED25519 SHA256:abc...
-re='^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9:]{8})[^ ]* [^ ]+ [^ ]+: Accepted ([^ ]+) for (.+) from ([^ ]+) port [0-9]+( ssh2)?(: ([^ ]+) ([^ ]+))?'
+on_login() {  # day time method user ip keytype fp
+  local day=$1 t=$2 method=$3 user=$4 ip=$5 keytype=$6 fp=$7 flags="" level=info uid
+  uid=$(getent passwd "$user" | cut -d: -f3)
+  if [ "$uid" = 0 ]; then flags+=" ⚠️ root login"; level=warn
+  elif [ -n "$uid" ] && [ "$uid" -lt 1000 ]; then flags+=" ⚠️ system account"; level=warn; fi
+  if [ "$ALERT_NEW_IP" = yes ] && ! grep -qxF "$user $ip" "$SEEN"; then
+    echo "$user $ip" >> "$SEEN"
+    flags+=" 🆕 first login from this IP"; level=warn
+  fi
+  if [ -n "$ALERT_HOURS" ] && ! hour_in_window "$ALERT_HOURS"; then flags+=" 🌙 outside usual hours"; level=warn; fi
+  send "$level" "🔐 $HOST: $user logged in from $ip${flags:+
+$flags}
+$method${fp:+ ($keytype $fp)} · $day $t UTC"
+}
 
-echo "watching SSH logins on $HOST"
-# Ubuntu/Debian log to ssh.service, other systems to sshd.service; matching both is harmless.
-journalctl -f -n 0 -o short-iso --no-pager -u ssh.service -u sshd.service |
-while IFS= read -r line; do
-  [[ $line =~ $re ]] || continue
-  method=${BASH_REMATCH[3]} user=${BASH_REMATCH[4]} ip=${BASH_REMATCH[5]}
-  keytype=${BASH_REMATCH[8]} fp=${BASH_REMATCH[9]}
-  send "🔐 $HOST: $user logged in from $ip
-$method${fp:+ ($keytype $fp)} · ${BASH_REMATCH[1]} ${BASH_REMATCH[2]} UTC" &
+on_failed() {
+  local now; now=$(date +%s)
+  [ "${ALERT_FAILED_BURST:-0}" -gt 0 ] 2>/dev/null || return 0
+  FAILS+=("$now")
+  while [ ${#FAILS[@]} -gt 0 ] && [ $((now - FAILS[0])) -gt $WINDOW ]; do FAILS=("${FAILS[@]:1}"); done
+  if [ ${#FAILS[@]} -ge "$ALERT_FAILED_BURST" ] && [ $((now - LAST_BURST)) -gt $WINDOW ]; then
+    LAST_BURST=$now
+    send warn "🧱 $HOST: ${#FAILS[@]} failed SSH logins in the last 10 minutes (is fail2ban working?)"
+  fi
+}
+
+on_sudo() {  # message
+  local m=$1 user rest cmd
+  [[ $m =~ ^\ *([^ ]+)\ :\ (.*)$ ]] || return 0
+  user=${BASH_REMATCH[1]}; rest=${BASH_REMATCH[2]}
+  cmd=$(sed -n 's/.*COMMAND=//p' <<<"$rest")
+  case $rest in
+    *"NOT in sudoers"*|*"not allowed to execute"*)
+      send critical "🚫 $HOST: $user tried sudo without permission${cmd:+: $cmd}";;
+    *"incorrect password attempt"*)
+      send warn "🔑 $HOST: $user failed the sudo password${cmd:+ ($cmd)}";;
+    *COMMAND=*)
+      [ "$ALERT_SUDO" = yes ] && send info "⚡ $HOST: $user ran sudo: $cmd";;
+  esac
+}
+
+on_su() {
+  local m=$1
+  case $m in
+    "FAILED SU "*|"FAILED su "*) send warn "🔑 $HOST: failed su: ${m#FAILED }";;
+    "(to "*) [ "$ALERT_SUDO" = yes ] && send info "⚡ $HOST: su $m";;
+    "Successful su for "*) [ "$ALERT_SUDO" = yes ] && send info "⚡ $HOST: $m";;
+  esac
+}
+
+on_account() {  # ident message
+  [ "$ALERT_USER_CHANGES" = yes ] || return 0
+  local m=$2
+  case $m in
+    "new user:"*|"new group:"*|"delete user"*|"delete group"*|"removed group"*|"removed shadow group"*|\
+    "add '"*|"change user"*|"user "*" added by "*|"user "*" removed by "*|*"password changed for"*|\
+    "changed password expiry"*|"lock user"*|"unlock user"*|"group "*|"members of group"*) ;;
+    *) return 0;;
+  esac
+  case $m in *"'sudo'"*|*"'admin'"*|*"'wheel'"*|*"'docker'"*|*" sudo"|*" admin"|*" wheel"|*" docker") USERBUF_LEVEL=critical;; esac
+  USERBUF+="
+• $1: ${m#pam_unix(*): }"
+  USERBUF_T=$(date +%s)
+}
+
+echo "watching SSH logins and account activity on $HOST"
+args=(); for i in $IDENTS; do args+=(-t "$i"); done
+journalctl -f -n 0 -o short-iso --no-pager "${args[@]}" |
+while true; do
+  if IFS= read -r -t 1 line; then
+    [[ $line =~ $line_re ]] || continue
+    day=${BASH_REMATCH[1]} t=${BASH_REMATCH[2]} ident=${BASH_REMATCH[3]} msg=${BASH_REMATCH[5]}
+    case $ident in
+      sshd|sshd-session)
+        if [[ $msg =~ $acc_re ]]; then
+          on_login "$day" "$t" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]}" "${BASH_REMATCH[7]}"
+        elif [[ $msg =~ $fail_re ]]; then on_failed; fi;;
+      sudo) on_sudo "$msg";;
+      su) on_su "$msg";;
+      *) on_account "$ident" "$msg";;
+    esac
+  else
+    rc=$?
+    [ $rc -gt 128 ] || { flush_users; break; }   # EOF: journalctl stopped
+  fi
+  # Coalesce related account changes (useradd logs several lines) into one alert.
+  [ -n "$USERBUF" ] && [ $(( $(date +%s) - USERBUF_T )) -ge 3 ] && flush_users
 done
 
 # journalctl only stops if something is wrong; fail so systemd restarts us.

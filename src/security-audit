@@ -1,60 +1,99 @@
 #!/bin/bash
-# server-audit-kit: daily read-only security audit for Ubuntu/Debian servers.
-# Changes nothing on the system except its own report/state files.
+# server-audit-kit: security audit for Ubuntu/Debian servers.
+# The audit is read-only: it changes nothing on the system except its own reports and state.
+#
+#   security-audit                   run the audit (what the daily timer does)
+#   security-audit status            current status and unacknowledged changes
+#   security-audit diff              what changed since the acknowledged baseline
+#   security-audit ack [SECTION...]  accept the current state (everything, or only the named sections)
+#   security-audit apply             apply audit.conf: enable/disable login alerts and the file watcher
+#   security-audit filewatch         check watched files now (run by security-file-watch.path)
+#   security-audit version
+#
 #   Reports: /var/log/security-audit/YYYY-MM-DD_HHMMSS.txt  (latest.txt links to the newest)
-#   State:   /var/lib/security-audit/{last.state,status}
-#   Config:  /etc/security-audit/audit.conf      (per-server settings)
-#            /etc/security-audit/telegram.env    (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID; secret)
-# If the Telegram summary cannot be sent, the baseline is NOT advanced (so the same changes
-# are reported again next run) and the script exits 1.
+#   State:   /var/lib/security-audit/  (last.state = acknowledged baseline, latest.json = summary)
+#   Config:  /etc/security-audit/audit.conf; secrets in telegram.env and notify.env
 set -u
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-CONF_DIR=${CONF_DIR:-/etc/security-audit}
+SELF=$(readlink -f "$0"); SELF_DIR=${SELF%/*}
+for KIT_LIB_DIR in "${KIT_LIB_DIR:-}" "$SELF_DIR/../lib/server-audit-kit" "$SELF_DIR/lib"; do
+  [ -n "$KIT_LIB_DIR" ] && [ -r "$KIT_LIB_DIR/common.sh" ] && break
+done
+# shellcheck source=src/lib/common.sh
+. "$KIT_LIB_DIR/common.sh" 2>/dev/null || { echo "security-audit: library common.sh not found" >&2; exit 1; }
+
 LOG_DIR=${LOG_DIR:-/var/log/security-audit}
 STATE_DIR=${STATE_DIR:-/var/lib/security-audit}
 NO_SEND=${NO_SEND:-0}
+BASELINE=$STATE_DIR/last.state       # acknowledged state
+CURRENT=$STATE_DIR/current.state     # state seen by the latest delivered run
+PENDING_SINCE=$STATE_DIR/pending.since
+HISTORY=$STATE_DIR/history.tsv
+ACK_LOG=$STATE_DIR/ack.log
+FW_STATE=$STATE_DIR/filewatch.state
+STATUS_FILE=$STATE_DIR/status
+FW_DROPIN=/etc/systemd/system/security-file-watch.path.d/paths.conf
 
-# Defaults (override in audit.conf)
-SERVER_LABEL=""
-REQUIRED_FILES=""
-REQUIRE_UFW=yes
-REQUIRE_FAIL2BAN=yes
-DISK_WARN_PCT=85
-KEEP_DAYS=30
-IGNORE_LISTEN=""
-DOCKER_PUBLIC_PORTS_OK=""
-HEALTHCHECK_URL=""
-# shellcheck disable=SC1091
-[ -r "$CONF_DIR/audit.conf" ] && . "$CONF_DIR/audit.conf"
+CMD=${1:-run}
+kit_load_config
+umask 077
 
 have() { command -v "$1" >/dev/null 2>&1; }
 sec() { echo "### $1"; }
+die() { echo "security-audit: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run as root: sudo security-audit $CMD"; }
+who_am_i() { echo "${SUDO_USER:-$(id -un)}"; }
 
-umask 077
-mkdir -p "$LOG_DIR" "$STATE_DIR"
+lock() {
+  mkdir -p "$LOG_DIR" "$STATE_DIR"
+  exec 9>"$STATE_DIR/lock"
+  flock -w 900 9 || die "another security-audit run is still in progress"
+}
 
-# One run at a time: the timer and a manual or installer run can overlap.
-exec 9>"$STATE_DIR/lock"
-flock -w 600 9 || { echo "another security-audit run is still in progress" >&2; exit 1; }
+# ---------- State helpers ----------
+# Sections whose content differs between two snapshots.
+changed_sections() {
+  awk 'NR==FNR{if(/^### /)s=$2; else a[s]=a[s] $0 "\n"; next}
+       /^### /{s=$2; seen[s]=1; next} {b[s]=b[s] $0 "\n"}
+       END{for(k in a) if(!(k in seen) || a[k]!=b[k]) print k; for(k in seen) if(!(k in a) && b[k]!="") print k}' \
+      "$1" "$2" | sort -u | xargs
+}
 
-NOW=$(date -u +%s)
-DAY=$(date -u -d "@$NOW" +%F)
-REPORT="$LOG_DIR/$(date -u -d "@$NOW" +%F_%H%M%S).txt"
-HOST=${SERVER_LABEL:-$(hostname)}
-NEW_STATE=$(mktemp "$STATE_DIR/new.XXXXXX")
-trap 'rm -f "$NEW_STATE"' EXIT
+section_body() { awk -v want="$2" '/^### /{s=$2; next} s==want' "$1"; }
 
-# Ubuntu and Debian call the unit ssh.service (sshd.service is only an alias there).
-SSH_UNIT=ssh.service
-systemctl is-active --quiet ssh.service || { systemctl is-active --quiet sshd.service && SSH_UNIT=sshd.service; }
+# Readable per-section diff: "- " was there before, "+ " is new.
+pretty_diff() {
+  local s
+  for s in $(changed_sections "$1" "$2"); do
+    echo "### $s"
+    diff <(section_body "$1" "$s") <(section_body "$2" "$s") | sed -n 's/^< /- /p; s/^> /+ /p'
+  done
+}
 
-# sshd -T fails on a broken config, or when /run/sshd is missing (socket-activated ssh
-# that has not started yet). Treat that as its own problem instead of reporting bogus values.
-SSHD_OK=1; SSHD_ERR=""
-SSHD_T=$(sshd -T 2>&1) || SSHD_OK=0
-[ -n "$SSHD_T" ] || SSHD_OK=0
-if [ $SSHD_OK = 0 ]; then SSHD_ERR=$(head -n 3 <<<"$SSHD_T"); SSHD_T=""; fi
+# Baseline with the named sections (or all, with no names) taken from the current state.
+merge_sections() {  # base current names...
+  local base=$1 cur=$2; shift 2
+  awk -v want=" $* " '
+    FNR==1{f++}
+    /^### /{s=$2; if(f==2 && !(s in pos)){pos[s]=++n; name[n]=s} if(f==1 && !(s in inbase)){inbase[s]=1; bn[++m]=s}}
+    {if(f==1) base[s]=base[s] $0 "\n"; else cur[s]=cur[s] $0 "\n"}
+    END{
+      for(i=1;i<=n;i++){s=name[i]; if(index(want," " s " ")) printf "%s", cur[s]; else if(s in inbase) printf "%s", base[s]}
+      for(i=1;i<=m;i++){s=bn[i]; if(!(s in pos) && !index(want," " s " ")) printf "%s", base[s]}
+    }' "$base" "$cur"
+}
+
+# Append to the baseline any section it does not have yet (used after upgrading the kit).
+add_new_sections() {  # base current
+  # shellcheck disable=SC2094  # awk has finished reading $1 before it appends to it
+  awk 'FNR==1{f++} /^### /{s=$2; if(f==1) have[s]=1} f==2 && !(s in have)' "$1" "$2" >> "$1"
+}
+
+ack_seq() { local n=0; [ -f "$ACK_LOG" ] && n=$(grep -c . "$ACK_LOG"); echo "${n:-0}"; }
+
+# ---------- Collection helpers ----------
+hash_files() { local f; for f in "$@"; do [ -f "$f" ] && sha256sum "$f"; done 2>/dev/null; }
 
 # Files sshd reads authorized keys from, for every account (honours AuthorizedKeysFile).
 authorized_key_files() {
@@ -75,25 +114,44 @@ authorized_key_files() {
 }
 
 # Mount points of local disk filesystems (so SUID files on a separate /home or /var are found).
-local_mounts() {
-  findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs,jfs 2>/dev/null || echo /
+local_mounts() { findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs,jfs 2>/dev/null || echo /; }
+
+# Paths watched in real time by security-file-watch.path (files or directories).
+watch_paths() {
+  {
+    printf '%s\n' /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d \
+      /etc/ssh/sshd_config /etc/ssh/sshd_config.d /etc/ld.so.preload /etc/crontab /etc/cron.d \
+      /etc/pam.d /etc/systemd/system /root/.ssh
+    awk -F: '$6 ~ /^\// && $6 != "/" {print $6 "/.ssh"}' /etc/passwd |
+      while read -r d; do [ -d "$d" ] && echo "$d"; done
+  } | sort -u
 }
 
+SYSCTL_KEYS="kernel.randomize_va_space kernel.kptr_restrict kernel.dmesg_restrict kernel.yama.ptrace_scope
+kernel.unprivileged_bpf_disabled kernel.kexec_load_disabled fs.protected_symlinks fs.protected_hardlinks
+fs.protected_fifos fs.protected_regular fs.suid_dumpable net.ipv4.ip_forward net.ipv6.conf.all.forwarding
+net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.send_redirects net.ipv4.conf.all.accept_source_route
+net.ipv4.conf.all.rp_filter net.ipv4.tcp_syncookies net.ipv4.conf.all.log_martians"
+sysctl_get() { local p=/proc/sys/${1//.//}; [ -r "$p" ] && tr -s '\t ' ' ' < "$p" || echo n/a; }
+
 # ---------- Snapshot: things that should NOT change without you knowing ----------
-{
+snapshot() {
+  local f m
   sec sshd
-  if [ $SSHD_OK = 1 ]; then
+  if [ "$SSHD_OK" = 1 ]; then
     grep -Ei '^(port|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|usepam|pubkeyauthentication|allowusers|allowgroups|maxauthtries|permitemptypasswords|authorizedkeysfile|authorizedkeyscommand) ' <<<"$SSHD_T" | sort
   else
     echo "sshd -T failed"
   fi
   sec sshd-config-files
-  sha256sum /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null
+  hash_files /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*
+  sec ssh-host-keys
+  for f in /etc/ssh/ssh_host_*_key.pub; do [ -f "$f" ] && ssh-keygen -lf "$f" 2>/dev/null; done
   sec firewall
   if have ufw; then ufw status verbose 2>/dev/null; else echo "ufw not installed"; fi
   sec listening-ports
   # IGNORE_LISTEN entries are proto:port:process; port or process may be '*' (not both).
-  ss -H -tulpn 2>/dev/null | awk -v ign="$IGNORE_LISTEN" '
+  awk -v ign="$IGNORE_LISTEN" '
     BEGIN { n = split(ign, L, " ") }
     { p = $7; sub(/^users:\(\("/, "", p); sub(/".*/, "", p)
       port = $5; sub(/.*:/, "", port)
@@ -101,11 +159,13 @@ local_mounts() {
         if (split(L[i], f, ":") != 3 || (f[2] == "*" && f[3] == "*")) continue
         if (f[1] == $1 && (f[2] == "*" || f[2] == port) && (f[3] == "*" || f[3] == p)) next
       }
-      print $1, $5, p }' | sort -u
+      print $1, $5, p }' <<<"$SS_LISTEN" | sort -u
   sec uid0-and-login-shells
   awk -F: '$3==0{print "uid0", $1} $7!~/(nologin|false|sync|halt|shutdown)$/{print "shell", $1, $7}' /etc/passwd | sort
   sec empty-passwords
   awk -F: '$2==""{print $1}' /etc/shadow
+  sec password-changes
+  awk -F: '$2 ~ /^\$/ {print $1, "last-changed-day=" $3}' /etc/shadow | sort
   sec sudo-group
   getent group sudo admin wheel
   sec sudoers-files
@@ -116,194 +176,643 @@ local_mounts() {
     ssh-keygen -lf "$f" 2>/dev/null | awk '{$1=""; print " " $0}'
   done
   sec cron-and-timers
-  sha256sum /etc/crontab /etc/anacrontab 2>/dev/null
+  hash_files /etc/crontab /etc/anacrontab
   find /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly ! -type d \
     -exec sha256sum {} + 2>/dev/null | sort -k2
   for f in /var/spool/cron/crontabs/*; do
     [ -f "$f" ] || continue
     grep -v '^\s*#' "$f" | grep -v '^\s*$' | sed "s|^|[${f##*/}] |"
   done
+  hash_files /var/spool/cron/atjobs/* | sed 's|^|at-job |'
   systemctl list-timers --all --no-legend 2>/dev/null | awk '{print $(NF-1)}' | sort
   sec enabled-services
   systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null | awk '{print $1}' | sort
   sec systemd-local-units
-  find /etc/systemd/system /etc/systemd/user -type f -exec sha256sum {} + 2>/dev/null | sort -k2
+  find /etc/systemd/system /etc/systemd/user /etc/systemd/system-generators /usr/local/lib/systemd \
+    -type f -exec sha256sum {} + 2>/dev/null | sort -k2
   find /etc/systemd/system /etc/systemd/user -type l -printf '%p -> %l\n' 2>/dev/null | sort
+  sec persistence
+  hash_files /etc/pam.d/* /etc/profile /etc/profile.d/* /etc/bash.bashrc /etc/environment /etc/rc.local \
+    /root/.bashrc /root/.profile /root/.bash_profile /root/.bash_login /root/.bash_logout \
+    /etc/udev/rules.d/* /etc/update-motd.d/* /etc/apt/apt.conf.d/* /etc/ld.so.conf /etc/ld.so.conf.d/* \
+    /etc/hosts /etc/nsswitch.conf /etc/modprobe.d/* /etc/modules /etc/modules-load.d/* \
+    /etc/sysctl.conf /etc/sysctl.d/*
+  sec apt-sources
+  hash_files /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/* \
+    /etc/apt/keyrings/* /etc/apt/preferences /etc/apt/preferences.d/*
+  sec kernel-modules-out-of-tree
+  # Modules flagged O (out-of-tree) or E (unsigned): DKMS drivers, but also the usual rootkit form.
+  awk '$NF ~ /^\(.*[OE].*\)$/ {print $1, $NF}' /proc/modules 2>/dev/null | sort
+  sec sysctl
+  for f in $SYSCTL_KEYS; do echo "$f = $(sysctl_get "$f")"; done
   sec suid-files
   local_mounts | sort -u | while read -r m; do find "$m" -xdev -perm -4000 -type f 2>/dev/null; done | sort -u
   sec ld-preload
   cat /etc/ld.so.preload 2>/dev/null
   sec required-files
   for f in $REQUIRED_FILES; do [ -e "$f" ] && echo "present $f" || echo "MISSING $f"; done
-  sec docker
-  if have docker; then
-    docker ps --format '{{.Image}} {{.Ports}}' 2>/dev/null | sort
-    docker ps -q 2>/dev/null | xargs -r docker inspect --format '{{.Config.Image}} privileged={{.HostConfig.Privileged}} {{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null | sort
+  if [ -n "$WEB_ROOTS" ]; then
+    sec web-root-scripts
+    for f in $WEB_ROOTS; do
+      [ -d "$f" ] && find "$f" -xdev -type f \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' \
+        -o -iname '*.phar' -o -iname '*.jsp' -o -iname '*.jspx' -o -iname '*.asp' -o -iname '*.aspx' \
+        -o -iname '*.cgi' -o -iname '*.pl' \) 2>/dev/null
+    done | sort
   fi
-} > "$NEW_STATE"
+  if [ "$VERIFY_PACKAGES" = yes ]; then
+    sec package-files
+    printf '%s\n' "$DPKG_VERIFY" | grep -v '^$'
+  fi
+  sec docker
+  if [ "$DOCKER_OK" = 1 ]; then
+    awk -F'\t' '{print $2, $3}' <<<"$DOCKER_PS" | sort
+    awk -F'|' 'NF{print $1, $2, $3, "privileged=" $4, "user=" ($5==""?"root":$5), "net=" $6, "mounts=" $7}' <<<"$DOCKER_INSPECT" | sort
+  fi
+}
+
+# ---------- Collection: run every probe once ----------
+collect() {
+  local f p exe comm days end name t
+  # Ubuntu and Debian call the unit ssh.service (sshd.service is only an alias there).
+  SSH_UNIT=ssh.service
+  systemctl is-active --quiet ssh.service 2>/dev/null ||
+    { systemctl is-active --quiet sshd.service 2>/dev/null && SSH_UNIT=sshd.service; }
+
+  # sshd -T fails on a broken config, or when /run/sshd is missing (socket-activated ssh
+  # that has not started yet). Treat that as its own problem instead of reporting bogus values.
+  SSHD_OK=1; SSHD_ERR=""
+  SSHD_T=$(sshd -T 2>&1) || SSHD_OK=0
+  [ -n "$SSHD_T" ] || SSHD_OK=0
+  if [ $SSHD_OK = 0 ]; then SSHD_ERR=$(head -n 3 <<<"$SSHD_T"); SSHD_T=""; fi
+
+  SS_LISTEN=$(ss -H -tulpn 2>/dev/null)
+
+  DPKG_VERIFY=""
+  if [ "$VERIFY_PACKAGES" = yes ] && have dpkg; then
+    # Skip documentation, man pages and locales: minimal images remove or replace them on purpose.
+    DPKG_VERIFY=$(dpkg --verify 2>/dev/null | grep -Ev '^[^ ]+ +(c +)?/usr/share/(doc|doc-base|man|info|locale|lintian)/' | sort -k2)
+  fi
+
+  DOCKER_OK=0; DOCKER_PS=""; DOCKER_INSPECT=""
+  if have docker && docker info >/dev/null 2>&1; then
+    DOCKER_OK=1
+    DOCKER_PS=$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' 2>/dev/null)
+    DOCKER_INSPECT=$(docker ps -q 2>/dev/null | xargs -r docker inspect --format \
+      '{{.Name}}|{{.Config.Image}}|{{.Image}}|{{.HostConfig.Privileged}}|{{.Config.User}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null)
+  fi
+
+  # Processes: programs deleted from disk, run from temp dirs, or fileless (memfd).
+  PROC_DELETED=(); PROC_SUSPECT=()
+  for p in /proc/[0-9]*; do
+    exe=$(readlink "$p/exe" 2>/dev/null) || continue
+    comm=$(cat "$p/comm" 2>/dev/null)
+    case $exe in
+      /tmp/*|/var/tmp/*|/dev/shm/*|/run/user/*) PROC_SUSPECT+=("$comm (pid ${p##*/}) runs from ${exe% (deleted)}");;
+      /memfd:runc*) ;;
+      /memfd:*) PROC_SUSPECT+=("$comm (pid ${p##*/}) runs from memory only (memfd)");;
+      *" (deleted)") PROC_DELETED+=("$comm (pid ${p##*/}) ${exe% (deleted)}");;
+    esac
+  done
+
+  # Established TCP connections; a shell or netcat with a network socket is a reverse-shell sign.
+  ESTABLISHED=$(ss -H -tnp state established 2>/dev/null | awk '{print $4, $NF}')
+  SHELL_NET=()
+  while read -r peer procs; do
+    [ -n "$peer" ] || continue
+    case $peer in 127.*|"[::1]"*|::1*|"[::ffff:127."*) continue;; esac
+    for name in $(grep -o '"[^"]*"' <<<"$procs" | tr -d '"' | sort -u); do
+      case $name in bash|sh|dash|zsh|ksh|fish|nc|ncat|netcat|socat|telnet)
+        SHELL_NET+=("$name has a connection to $peer");;
+      esac
+    done
+  done <<<"$ESTABLISHED"
+
+  # TLS certificates (files and remote hosts).
+  TLS_LINES=(); TLS_WARN=()
+  if have openssl; then
+    local certs=()
+    for t in $TLS_CERTS; do
+      if [ "$t" = auto ]; then certs+=(/etc/letsencrypt/live/*/cert.pem); else certs+=("$t"); fi
+    done
+    for f in "${certs[@]}" $TLS_HOSTS; do
+      case $f in
+        */*) [ -r "$f" ] || continue
+             end=$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | cut -d= -f2)
+             name=$f; [[ $f == /etc/letsencrypt/live/* ]] && { name=${f%/cert.pem}; name=${name##*/}; };;
+        *:*) end=$(timeout 15 openssl s_client -connect "$f" -servername "${f%:*}" </dev/null 2>/dev/null |
+                   openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+             name=$f
+             [ -n "$end" ] || { TLS_WARN+=("could not read the TLS certificate of $f"); continue; };;
+        *) continue;;
+      esac
+      [ -n "$end" ] || continue
+      days=$(( ($(date -u -d "$end" +%s) - NOW) / 86400 ))
+      TLS_LINES+=("$days days left  $name")
+      if [ "$days" -lt 0 ]; then TLS_WARN+=("TLS certificate expired: $name")
+      elif [ "$days" -lt "$TLS_WARN_DAYS" ]; then TLS_WARN+=("TLS certificate expires in $days days: $name"); fi
+    done
+  fi
+
+  # Kernel: running vs newest installed.
+  KERNEL_RUNNING=$(uname -r); KERNEL_NEWEST=""
+  for f in /boot/vmlinuz-*; do [ -e "$f" ] && KERNEL_NEWEST=$(printf '%s\n%s\n' "$KERNEL_NEWEST" "${f#/boot/vmlinuz-}" | sort -V | tail -1); done
+}
+
+# ---------- Optional heavy checks ----------
+optional_tools() {
+  LYNIS_SCORE=""; RK_OUT=""; CHK_OUT=""; CVE_INFO=""
+  local prev codename n
+  if [ "$LYNIS" = yes ]; then
+    if have lynis; then
+      lynis audit system --cronjob --quiet >/dev/null 2>&1
+      LYNIS_SCORE=$(sed -n 's/^hardening_index=//p' /var/log/lynis-report.dat 2>/dev/null | tail -1)
+      prev=$(awk -F'\t' '$9!=""{v=$9} END{print v}' "$HISTORY" 2>/dev/null)
+      if [ -n "$LYNIS_SCORE" ] && [ -n "$prev" ] && [ "$LYNIS_SCORE" -lt "$prev" ]; then
+        WARN+=("Lynis hardening score dropped from $prev to $LYNIS_SCORE")
+      fi
+    else WARN+=("LYNIS=yes but lynis is not installed (apt install lynis)"); fi
+  fi
+  if [ "$RKHUNTER" = yes ]; then
+    if have rkhunter; then
+      RK_OUT=$(rkhunter --check --skip-keypress --report-warnings-only --nocolors 2>&1 | grep -v '^$')
+      n=$(grep -c '^Warning:' <<<"$RK_OUT")
+      [ "$n" -gt 0 ] && CRIT+=("rkhunter reported $n warning(s) (see report)")
+    else WARN+=("RKHUNTER=yes but rkhunter is not installed (apt install rkhunter)"); fi
+  fi
+  if [ "$CHKROOTKIT" = yes ]; then
+    if have chkrootkit; then
+      CHK_OUT=$(chkrootkit -q 2>&1 | grep -v '^$')
+      n=$(grep -c 'INFECTED' <<<"$CHK_OUT")
+      [ "$n" -gt 0 ] && CRIT+=("chkrootkit reported $n infection(s) (see report)")
+    else WARN+=("CHKROOTKIT=yes but chkrootkit is not installed (apt install chkrootkit)"); fi
+  fi
+  if have debsecan; then
+    # shellcheck disable=SC1091
+    codename=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")
+    if [ -n "$codename" ]; then
+      n=$(debsecan --suite "$codename" --only-fixed 2>/dev/null | grep -c .)
+      CVE_INFO="$n CVEs with fixes available (debsecan)"
+    fi
+  elif have pro && have python3; then
+    n=$(pro security-status --format json 2>/dev/null | python3 -c 'import json,sys
+d=json.load(sys.stdin).get("summary",{})
+print(sum(v for k,v in d.items() if k.startswith("num_") and k.endswith("_updates") and isinstance(v,int)))' 2>/dev/null)
+    [ -n "$n" ] && CVE_INFO="$n security updates available incl. ESM (pro security-status)"
+  fi
+}
 
 # ---------- Health checks: things that should always be true ----------
-WARN=()
-if [ $SSHD_OK = 1 ]; then
-  grep -qx 'permitrootlogin no' <<<"$SSHD_T" || WARN+=("SSH root login is not disabled")
-  if ! grep -qx 'passwordauthentication no' <<<"$SSHD_T"; then
-    WARN+=("SSH password login is enabled")
-  elif grep -qx 'usepam yes' <<<"$SSHD_T" &&
-       grep -qxE '(kbdinteractiveauthentication|challengeresponseauthentication) yes' <<<"$SSHD_T"; then
-    WARN+=("SSH password login is still possible via keyboard-interactive/PAM")
-  fi
-else
-  WARN+=("sshd -T failed, SSH settings could not be checked")
-fi
-if [ "$REQUIRE_UFW" = yes ]; then
-  { have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; } || WARN+=("UFW firewall is not active")
-fi
-if [ "$REQUIRE_FAIL2BAN" = yes ]; then
-  if [ "$(systemctl is-active fail2ban 2>/dev/null)" != active ]; then
-    WARN+=("fail2ban is not running")
-  elif ! fail2ban-client status sshd >/dev/null 2>&1; then
-    WARN+=("fail2ban sshd jail is not enabled")
+health_checks() {
+  local f n l p bad
+  if [ "$SSHD_OK" = 1 ]; then
+    grep -qx 'permitrootlogin no' <<<"$SSHD_T" || WARN+=("SSH root login is not disabled")
+    if ! grep -qx 'passwordauthentication no' <<<"$SSHD_T"; then
+      WARN+=("SSH password login is enabled")
+    elif grep -qx 'usepam yes' <<<"$SSHD_T" &&
+         grep -qxE '(kbdinteractiveauthentication|challengeresponseauthentication) yes' <<<"$SSHD_T"; then
+      WARN+=("SSH password login is still possible via keyboard-interactive/PAM")
+    fi
   else
-    JM=$(fail2ban-client get sshd journalmatch 2>/dev/null)
-    if grep -qE '_SYSTEMD_UNIT=|_COMM=' <<<"$JM"; then
-      # Common Ubuntu 24.04 pitfall: jail watches sshd.service but logs come from ssh.service
-      grep -qF "_SYSTEMD_UNIT=$SSH_UNIT" <<<"$JM" ||
-        WARN+=("fail2ban sshd jail is not watching $SSH_UNIT (it sees no SSH failures)")
+    WARN+=("sshd -T failed, SSH settings could not be checked")
+  fi
+  if [ "$REQUIRE_UFW" = yes ]; then
+    { have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; } || WARN+=("UFW firewall is not active")
+  fi
+  if [ "$REQUIRE_FAIL2BAN" = yes ]; then
+    if [ "$(systemctl is-active fail2ban 2>/dev/null)" != active ]; then
+      WARN+=("fail2ban is not running")
+    elif ! fail2ban-client status sshd >/dev/null 2>&1; then
+      WARN+=("fail2ban sshd jail is not enabled")
     else
-      # File backend: at least one watched log file must exist and have content.
-      F2B_OK=0
-      for l in $(fail2ban-client get sshd logpath 2>/dev/null | grep -o '/[^[:space:]]*'); do
-        [ -s "$l" ] && F2B_OK=1
-      done
-      [ $F2B_OK = 1 ] || WARN+=("fail2ban sshd jail watches no existing log file (it sees no SSH failures)")
+      local jm; jm=$(fail2ban-client get sshd journalmatch 2>/dev/null)
+      if grep -qE '_SYSTEMD_UNIT=|_COMM=' <<<"$jm"; then
+        # Common Ubuntu 24.04 pitfall: jail watches sshd.service but logs come from ssh.service
+        grep -qF "_SYSTEMD_UNIT=$SSH_UNIT" <<<"$jm" ||
+          WARN+=("fail2ban sshd jail is not watching $SSH_UNIT (it sees no SSH failures)")
+      else
+        n=0
+        for l in $(fail2ban-client get sshd logpath 2>/dev/null | grep -o '/[^[:space:]]*'); do [ -s "$l" ] && n=1; done
+        [ $n = 1 ] || WARN+=("fail2ban sshd jail watches no existing log file (it sees no SSH failures)")
+      fi
     fi
   fi
-fi
-[ -s /etc/ld.so.preload ] && WARN+=("/etc/ld.so.preload is not empty")
-MISSING=0
-for f in $REQUIRED_FILES; do [ -e "$f" ] || MISSING=$((MISSING + 1)); done
-[ $MISSING -gt 0 ] && WARN+=("$MISSING required file(s) missing (see report)")
-visudo -c >/dev/null 2>&1 || WARN+=("visudo -c reports a sudoers problem")
-[ -f /var/run/reboot-required ] && WARN+=("reboot required")
-FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -v '^security-audit' | xargs)
-[ -n "$FAILED_UNITS" ] && WARN+=("failed services: $FAILED_UNITS")
-DISK=$(df --output=pcent / | tail -1 | tr -dc 0-9)
-[ "${DISK:-0}" -ge "$DISK_WARN_PCT" ] && WARN+=("disk / is ${DISK}% full")
-# Automatic updates need the package, APT::Periodic::Unattended-Upgrade != 0 and the apt timer.
-AU=$(apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null | sed -nE 's/^APT::Periodic::Unattended-Upgrade "([^"]*)";/\1/p' | tail -1)
-if [ ! -x /usr/bin/unattended-upgrade ] || [ "${AU:-0}" = 0 ] ||
-   ! systemctl is-enabled --quiet apt-daily-upgrade.timer 2>/dev/null; then
-  WARN+=("automatic security updates (unattended-upgrades) are not enabled")
-fi
-# Docker-published ports skip UFW's rules, so flag any bound to all interfaces.
-if have docker; then
-  DOCKER_PUBLIC=$(docker ps --format '{{.Ports}}' 2>/dev/null | tr ',' '\n' |
-    sed -nE 's/^ *(0\.0\.0\.0|\[::\]|::):([0-9]+(-[0-9]+)?)->.*/\2/p' | sort -u | sort -n)
-  BAD_PORTS=""
-  for p in $DOCKER_PUBLIC; do
-    case " $DOCKER_PUBLIC_PORTS_OK " in *" $p "*) ;; *) BAD_PORTS+="$p ";; esac
+  [ -s /etc/ld.so.preload ] && CRIT+=("/etc/ld.so.preload is not empty (libraries forced into every program)")
+  n=0; for f in $REQUIRED_FILES; do [ -e "$f" ] || n=$((n + 1)); done
+  [ $n -gt 0 ] && WARN+=("$n required file(s) missing (see report)")
+  visudo -c >/dev/null 2>&1 || WARN+=("visudo -c reports a sudoers problem")
+  [ -f /var/run/reboot-required ] && WARN+=("reboot required")
+  if [ -n "$KERNEL_NEWEST" ] && [ "$KERNEL_NEWEST" != "$KERNEL_RUNNING" ] &&
+     [ "$(printf '%s\n%s\n' "$KERNEL_RUNNING" "$KERNEL_NEWEST" | sort -V | tail -1)" = "$KERNEL_NEWEST" ]; then
+    WARN+=("running kernel $KERNEL_RUNNING is older than installed $KERNEL_NEWEST (reboot to apply)")
+  fi
+  FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -v '^security-' | xargs)
+  [ -n "$FAILED_UNITS" ] && WARN+=("failed services: $FAILED_UNITS")
+  DISK=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+  [ "${DISK:-0}" -ge "$DISK_WARN_PCT" ] && WARN+=("disk / is ${DISK}% full")
+  # Automatic updates need the package, APT::Periodic::Unattended-Upgrade != 0 and the apt timer.
+  local au
+  au=$(apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null | sed -nE 's/^APT::Periodic::Unattended-Upgrade "([^"]*)";/\1/p' | tail -1)
+  if [ ! -x /usr/bin/unattended-upgrade ] || [ "${au:-0}" = 0 ] ||
+     ! systemctl is-enabled --quiet apt-daily-upgrade.timer 2>/dev/null; then
+    WARN+=("automatic security updates (unattended-upgrades) are not enabled")
+  fi
+  # Kernel hardening that should never be off.
+  [ "$(sysctl_get kernel.randomize_va_space)" = 2 ] || WARN+=("ASLR is not fully enabled (kernel.randomize_va_space)")
+  for f in fs.protected_symlinks fs.protected_hardlinks; do
+    [ "$(sysctl_get "$f")" = 0 ] && WARN+=("$f is disabled")
   done
-  [ -n "$BAD_PORTS" ] && WARN+=("Docker publishes port(s) ${BAD_PORTS% } on all interfaces (bypasses UFW)")
-fi
+  # Package files that differ from what the package installed (binaries, not config files).
+  if [ -n "$DPKG_VERIFY" ]; then
+    n=$(awk '$1 ~ /^..5/ && $2 != "c"' <<<"$DPKG_VERIFY" | grep -c .)
+    [ "$n" -gt 0 ] && CRIT+=("$n installed program/library file(s) differ from their package (possible tampering, see report)")
+  fi
+  # Processes.
+  for p in "${PROC_SUSPECT[@]}"; do CRIT+=("process $p"); done
+  [ ${#PROC_DELETED[@]} -gt 0 ] && WARN+=("${#PROC_DELETED[@]} process(es) run programs deleted from disk (restart them after updates, or investigate)")
+  for p in "${SHELL_NET[@]}"; do CRIT+=("possible reverse shell: $p"); done
+  # Docker: published ports skip UFW; privileged containers and docker.sock mounts are root on the host.
+  if [ "$DOCKER_OK" = 1 ]; then
+    local pub; bad=""
+    pub=$(awk -F'\t' '{print $3}' <<<"$DOCKER_PS" | tr ',' '\n' |
+      sed -nE 's/^ *(0\.0\.0\.0|\[::\]|::):([0-9]+(-[0-9]+)?)->.*/\2/p' | sort -u | sort -n)
+    for p in $pub; do case " $DOCKER_PUBLIC_PORTS_OK " in *" $p "*) ;; *) bad+="$p ";; esac; done
+    [ -n "$bad" ] && WARN+=("Docker publishes port(s) ${bad% } on all interfaces (bypasses UFW)")
+    while IFS='|' read -r name _ _ priv _ _ mounts; do
+      [ -n "$name" ] || continue
+      [ "$priv" = true ] && WARN+=("Docker container ${name#/} runs privileged")
+      case " $mounts " in *" /var/run/docker.sock "*|*" /run/docker.sock "*)
+        WARN+=("Docker container ${name#/} has docker.sock mounted (it can control the host)");; esac
+    done <<<"$DOCKER_INSPECT"
+  fi
+  for p in "${TLS_WARN[@]}"; do WARN+=("$p"); done
+  # Kit self-check: installed files must match the manifest written by the installer.
+  KIT_HASH=""
+  if [ -r "$KIT_LIB_DIR/MANIFEST" ]; then
+    KIT_HASH=$(sha256sum < "$KIT_LIB_DIR/MANIFEST" | cut -c1-12)
+    sha256sum -c --quiet --strict "$KIT_LIB_DIR/MANIFEST" >/dev/null 2>&1 ||
+      CRIT+=("server-audit-kit's own files were changed outside the installer")
+  fi
+  return 0
+}
 
 # ---------- Activity in the last 24h (info, not diffed) ----------
-SSHLOG=$(journalctl -u "$SSH_UNIT" --since "24 hours ago" --no-pager 2>/dev/null)
-FAILED=$(grep -cE 'Invalid user|Failed (password|publickey)' <<<"$SSHLOG")
-ACCEPTED=$(grep 'Accepted ' <<<"$SSHLOG")
-N_ACC=$(grep -c . <<<"$ACCEPTED")
-BANNED=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Currently banned/{print $2}')
-TOTAL_BANNED=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total banned/{print $2}')
-UPGRADABLE=$(apt list --upgradable 2>/dev/null | tail -n +2)
-UPG=$(grep -c . <<<"$UPGRADABLE")
-SEC_UPG=$(grep -c -- '-security' <<<"$UPGRADABLE")
-[ "${SEC_UPG:-0}" -gt 0 ] && WARN+=("$SEC_UPG security updates pending")
+activity() {
+  local u uid
+  SSHLOG=$(journalctl -u "$SSH_UNIT" --since "24 hours ago" --no-pager 2>/dev/null)
+  FAILED=$(grep -cE 'Invalid user|Failed (password|publickey)' <<<"$SSHLOG")
+  ACCEPTED=$(grep 'Accepted ' <<<"$SSHLOG")
+  N_ACC=$(grep -c . <<<"$ACCEPTED")
+  while read -r u; do
+    [ -n "$u" ] || continue
+    uid=$(getent passwd "$u" | cut -d: -f3)
+    [ -n "$uid" ] && [ "$uid" != 0 ] && [ "$uid" -lt 1000 ] && WARN+=("SSH login by system account $u")
+  done < <(sed -nE 's/.*Accepted [^ ]+ for (.+) from .*/\1/p' <<<"$ACCEPTED" | sort -u)
+  SUDO_LINES=$(journalctl -t sudo --since "24 hours ago" --no-pager -o short-iso 2>/dev/null | grep ' : .*COMMAND=')
+  N_SUDO=$(grep -c . <<<"$SUDO_LINES")
+  SUDO_BY=$(sed -nE 's/^[^ ]+ [^ ]+ [^ ]+: +([^ ]+) : .*/\1/p' <<<"$SUDO_LINES" | sort | uniq -c | sort -rn |
+    awk '{printf "%s%s %s", (NR>1?", ":""), $2, $1}')
+  BANNED=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Currently banned/{print $2}')
+  TOTAL_BANNED=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total banned/{print $2}')
+  UPGRADABLE=$(apt list --upgradable 2>/dev/null | tail -n +2)
+  UPG=$(grep -c . <<<"$UPGRADABLE")
+  SEC_UPG=$(grep -c -- '-security' <<<"$UPGRADABLE")
+  [ "${SEC_UPG:-0}" -gt 0 ] && WARN+=("$SEC_UPG security updates pending")
+  return 0
+}
 
-# ---------- Diff against previous run ----------
-FIRST_RUN=0; DIFF=""; CHANGED_SECTIONS=""
-if [ -f "$STATE_DIR/last.state" ]; then
-  if ! cmp -s "$STATE_DIR/last.state" "$NEW_STATE"; then
-    DIFF=$(diff -U0 "$STATE_DIR/last.state" "$NEW_STATE" | grep -E '^[-+][^-+]|^@@')
-    CHANGED_SECTIONS=$(awk 'NR==FNR{if(/^### /)s=$2; else a[s]=a[s] $0 "\n"; next}
-                            /^### /{s=$2; next} {b[s]=b[s] $0 "\n"}
-                            END{for(k in a) if(a[k]!=b[k]) print k; for(k in b) if(!(k in a)) print k}' \
-                       "$STATE_DIR/last.state" "$NEW_STATE" | sort -u | xargs)
+# ---------- JSON summary (for the collector, webhooks and tooling) ----------
+listening_json() {
+  local out="" proto laddr addr port proc users
+  while read -r proto _ _ _ laddr _ users; do
+    [ -n "$proto" ] || continue
+    port=${laddr##*:}; addr=${laddr%:*}
+    proc=$(sed -nE 's/^users:\(\("([^"]*)".*/\1/p' <<<"$users")
+    out+="${out:+,}{\"proto\":$(json_str "$proto"),\"addr\":$(json_str "$addr"),\"port\":$(num_or_null "$port"),\"process\":$(json_str "$proc")}"
+  done <<<"$SS_LISTEN"
+  printf '[%s]' "$out"
+}
+
+num_or_null() { [[ ${1:-} =~ ^[0-9]+$ ]] && echo "$1" || echo null; }
+
+write_json() {
+  local bsha=""
+  [ -f "$BASELINE" ] && bsha=$(sha256sum < "$BASELINE" | cut -d' ' -f1)
+  printf '{"schema":1,"host":%s,"hostname":%s,"version":%s,"kit_hash":%s,' \
+    "$(json_str "$HOST")" "$(json_str "$(hostname)")" "$(json_str "$KIT_VERSION")" "$(json_str "$KIT_HASH")"
+  printf '"time":%s,"epoch":%d,"status":%s,"level":%s,"first_run":%s,"ack_mode":%s,' \
+    "$(json_str "$(date -u -d "@$NOW" +%FT%TZ)")" "$NOW" "$(json_str "$STATUS")" "$(json_str "$LEVEL")" \
+    "$([ "$FIRST_RUN" = 1 ] && echo true || echo false)" "$(json_str "$ACK_MODE")"
+  # shellcheck disable=SC2086
+  printf '"changed_sections":%s,"new_changes":%s,"pending_since":%s,"delivered":%s,' \
+    "$(json_arr $CHANGED)" "$(json_arr $NEW_SINCE_LAST)" "$(num_or_null "$(cat "$PENDING_SINCE" 2>/dev/null)")" \
+    "$([ "$SEND_FAILED" = 0 ] && echo true || echo false)"
+  printf '"warnings":%s,"critical":%s,' "$(json_arr "${WARN[@]}")" "$(json_arr "${CRIT[@]}")"
+  printf '"stats":{"logins":%d,"failed":%d,"banned":%s,"updates":%d,"security_updates":%d,"disk_pct":%s,"sudo_commands":%d},' \
+    "$N_ACC" "$FAILED" "$(num_or_null "$BANNED")" "$UPG" "$SEC_UPG" "$(num_or_null "$DISK")" "$N_SUDO"
+  printf '"lynis_score":%s,"cve_info":%s,"kernel":{"running":%s,"newest":%s},' \
+    "$(num_or_null "$LYNIS_SCORE")" "$(json_str "$CVE_INFO")" "$(json_str "$KERNEL_RUNNING")" "$(json_str "$KERNEL_NEWEST")"
+  # shellcheck disable=SC2086
+  printf '"listening":%s,"public_address":%s,"public_ports_ok":%s,"baseline_sha256":%s,"ack_seq":%d}\n' \
+    "$(listening_json)" "$(json_str "$PUBLIC_ADDRESS")" "$(json_arr $PUBLIC_PORTS_OK)" "$(json_str "$bsha")" "$(ack_seq)"
+}
+
+# ---------- Weekly digest ----------
+digest() {
+  [ -n "$DIGEST_DAY" ] && [ "$(date -u -d "@$NOW" +%a)" = "$DIGEST_DAY" ] && [ -f "$HISTORY" ] || return 0
+  awk -F'\t' -v since=$((NOW - 7 * 86400)) '
+    $1 >= since { runs++; if ($3 > 0) ch++; if ($4 + $5 > mw) mw = $4 + $5; lg += $6; fl += $7; sd += $8
+                  if ($9 != "") { if (ls == "") ls = $9; le = $9 } }
+    END { if (!runs) exit
+          printf "Week: %d runs, %d with changes, max %d warnings, %d logins, %d failed, %d sudo", runs, ch, mw, lg, fl, sd
+          if (ls != "") printf ", Lynis %s→%s", ls, le
+          print "" }' "$HISTORY"
+}
+
+# ---------- Commands ----------
+cmd_run() {
+  need_root; lock
+  NOW=$(date -u +%s)
+  local day report new msg icon rc delivered=1 w
+  day=$(date -u -d "@$NOW" +%F)
+  report="$LOG_DIR/$(date -u -d "@$NOW" +%F_%H%M%S).txt"
+  new=$(mktemp "$STATE_DIR/new.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -f '$new'" EXIT
+  kit_load_secrets
+  WARN=(); CRIT=()
+
+  collect
+  snapshot > "$new"
+  health_checks
+  activity
+  optional_tools
+
+  # ---------- Diff against the acknowledged baseline ----------
+  FIRST_RUN=0; CHANGED=""; NEW_SINCE_LAST=""; DIFF=""
+  if [ -f "$BASELINE" ]; then
+    # After a kit upgrade (flag left by the installer), sections that did not exist before are
+    # accepted as they are, instead of showing up as "changes".
+    if [ -f "$STATE_DIR/ack-new-sections" ] || [ "${ACK_NEW_SECTIONS:-0}" = 1 ]; then
+      add_new_sections "$BASELINE" "$new"; rm -f "$STATE_DIR/ack-new-sections"
+    fi
+    CHANGED=$(changed_sections "$BASELINE" "$new")
+    if [ -n "$CHANGED" ]; then
+      DIFF=$(pretty_diff "$BASELINE" "$new")
+      if [ "$ACK_MODE" = manual ] && [ -f "$CURRENT" ]; then NEW_SINCE_LAST=$(changed_sections "$CURRENT" "$new")
+      else NEW_SINCE_LAST=$CHANGED; fi
+    fi
+  else
+    FIRST_RUN=1
   fi
-else
-  FIRST_RUN=1
-fi
+  [ -n "$CHANGED" ] && [ ! -f "$PENDING_SINCE" ] && echo "$NOW" > "$PENDING_SINCE"
+  [ -z "$CHANGED" ] && rm -f "$PENDING_SINCE"
+  local since=""
+  [ -f "$PENDING_SINCE" ] && since=$(date -u -d "@$(cat "$PENDING_SINCE")" +%F)
 
-# ---------- Write full report ----------
-{
-  echo "Security audit for $HOST, $(date -u -d "@$NOW" '+%F %H:%M UTC')"
-  echo
-  if [ $FIRST_RUN = 1 ]; then echo "FIRST RUN: baseline recorded, nothing to compare yet."
-  elif [ -z "$CHANGED_SECTIONS" ]; then echo "CHANGES SINCE LAST RUN: none"
-  else echo "CHANGES SINCE LAST RUN in: $CHANGED_SECTIONS"; echo "(- = was there before, + = new)"; echo "$DIFF"; fi
-  echo
-  echo "WARNINGS: ${#WARN[@]}"; for w in "${WARN[@]}"; do echo "  - $w"; done
-  [ -n "$SSHD_ERR" ] && { echo "  sshd -T said:"; sed 's/^/    /' <<<"$SSHD_ERR"; }
-  echo
-  echo "LAST 24H: $N_ACC SSH logins, $FAILED failed attempts, fail2ban banned now=${BANNED:-n/a} total=${TOTAL_BANNED:-n/a}"
-  echo "UPDATES: $UPG pending ($SEC_UPG security)   DISK: ${DISK}%"
-  echo
-  echo "--- Accepted SSH logins (24h) ---"; echo "$ACCEPTED" | sed -E 's/ sshd(-session)?\[[0-9]+\]//'
-  echo
-  echo "--- Pending updates ---"; echo "$UPGRADABLE"
-  echo
-  echo "--- Full snapshot ---"; cat "$NEW_STATE"
-} > "$REPORT"
-ln -sfn "${REPORT##*/}" "$LOG_DIR/latest.txt"
+  # ---------- Status ----------
+  LEVEL=info
+  if [ $FIRST_RUN = 1 ]; then STATUS="baseline recorded"
+  elif [ -z "$CHANGED" ] && [ ${#WARN[@]} = 0 ] && [ ${#CRIT[@]} = 0 ]; then STATUS="OK, no changes"
+  else
+    LEVEL=warn
+    local nw=$(( ${#WARN[@]} + ${#CRIT[@]} )) what=""
+    if [ -n "$CHANGED" ]; then
+      if [ "$ACK_MODE" = manual ]; then
+        what="unacknowledged changes in $CHANGED (since $since)"
+        [ -n "$NEW_SINCE_LAST" ] && [ "$NEW_SINCE_LAST" != "$CHANGED" ] && what+=", new today: $NEW_SINCE_LAST"
+      else what="changes in $CHANGED"; fi
+      what+="; "
+    fi
+    STATUS="ATTENTION: ${what}${nw} warning(s)"
+  fi
+  [ ${#CRIT[@]} -gt 0 ] && LEVEL=critical
 
-if [ $FIRST_RUN = 1 ]; then STATUS="baseline recorded"
-elif [ -z "$CHANGED_SECTIONS" ] && [ ${#WARN[@]} = 0 ]; then STATUS="OK, no changes"
-else STATUS="ATTENTION: ${CHANGED_SECTIONS:+changes in $CHANGED_SECTIONS; }${#WARN[@]} warning(s)"; fi
+  # ---------- Full report ----------
+  {
+    echo "Security audit for $HOST, $(date -u -d "@$NOW" '+%F %H:%M UTC')  (server-audit-kit $KIT_VERSION${KIT_HASH:+, $KIT_HASH})"
+    echo
+    if [ $FIRST_RUN = 1 ]; then echo "FIRST RUN: baseline recorded, nothing to compare yet."
+    elif [ -z "$CHANGED" ]; then echo "CHANGES SINCE BASELINE: none"
+    else
+      echo "CHANGES SINCE BASELINE in: $CHANGED"
+      [ "$ACK_MODE" = manual ] && echo "(unacknowledged since $since; accept with: sudo security-audit ack [SECTION...])"
+      echo "(- = in the baseline, + = now)"; echo "$DIFF"
+    fi
+    echo
+    echo "CRITICAL: ${#CRIT[@]}"; for w in "${CRIT[@]}"; do echo "  - $w"; done
+    echo "WARNINGS: ${#WARN[@]}"; for w in "${WARN[@]}"; do echo "  - $w"; done
+    [ -n "$SSHD_ERR" ] && { echo "  sshd -T said:"; sed 's/^/    /' <<<"$SSHD_ERR"; }
+    echo
+    echo "LAST 24H: $N_ACC SSH logins, $FAILED failed attempts, fail2ban banned now=${BANNED:-n/a} total=${TOTAL_BANNED:-n/a}, $N_SUDO sudo commands"
+    echo "UPDATES: $UPG pending ($SEC_UPG security)   DISK: ${DISK}%   KERNEL: $KERNEL_RUNNING${KERNEL_NEWEST:+ (newest installed $KERNEL_NEWEST)}"
+    [ -n "$CVE_INFO" ] && echo "VULNERABILITIES: $CVE_INFO"
+    [ -n "$LYNIS_SCORE" ] && echo "LYNIS HARDENING INDEX: $LYNIS_SCORE"
+    echo
+    echo "--- Accepted SSH logins (24h) ---"; echo "$ACCEPTED" | sed -E 's/ sshd(-session)?\[[0-9]+\]//'
+    echo; echo "--- sudo commands (24h) ---"; echo "$SUDO_LINES"
+    echo; echo "--- Pending updates ---"; echo "$UPGRADABLE"
+    if [ ${#PROC_DELETED[@]} -gt 0 ]; then echo; echo "--- Processes running deleted programs ---"; printf '%s\n' "${PROC_DELETED[@]}"; fi
+    echo; echo "--- Established TCP connections (peer, process) ---"; head -n 100 <<<"$ESTABLISHED"
+    if [ ${#TLS_LINES[@]} -gt 0 ]; then echo; echo "--- TLS certificates ---"; printf '%s\n' "${TLS_LINES[@]}"; fi
+    if [ -n "$DPKG_VERIFY" ]; then echo; echo "--- dpkg --verify (files that differ from their package) ---"; echo "$DPKG_VERIFY"; fi
+    if [ -n "$RK_OUT" ]; then echo; echo "--- rkhunter ---"; echo "$RK_OUT"; fi
+    if [ -n "$CHK_OUT" ]; then echo; echo "--- chkrootkit ---"; echo "$CHK_OUT"; fi
+    echo; echo "--- Full snapshot ---"; cat "$new"
+  } > "$report"
+  ln -sfn "${report##*/}" "$LOG_DIR/latest.txt"
 
-# ---------- Telegram summary (no IPs, keys or diff contents) ----------
-SEND_FAILED=0
-TG="$CONF_DIR/telegram.env"
-if [ "$NO_SEND" != 1 ] && [ -r "$TG" ]; then
-  TELEGRAM_BOT_TOKEN=""; TELEGRAM_CHAT_ID=""
-  # shellcheck disable=SC1090
-  . "$TG"
-  if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-    case "$STATUS" in OK*|baseline*) ICON="✅";; *) ICON="⚠️";; esac
-    MSG="$ICON $HOST security audit $DAY
+  # ---------- Notification (no IPs, keys or diff contents) ----------
+  SEND_FAILED=0
+  if [ "$NO_SEND" != 1 ]; then
+    case $LEVEL in critical) icon="🚨";; warn) icon="⚠️";; *) icon="✅";; esac
+    msg="$icon $HOST security audit $day
 $STATUS"
-    for w in "${WARN[@]}"; do MSG+="
+    for w in "${CRIT[@]}"; do msg+="
+🚨 $w"; done
+    for w in "${WARN[@]}"; do msg+="
 • $w"; done
-    MSG+="
+    [ -n "$CHANGED" ] && [ "$ACK_MODE" = manual ] && msg+="
+Review: sudo security-audit diff · accept: sudo security-audit ack"
+    msg+="
 
-24h: $N_ACC logins, $FAILED failed, ${BANNED:-n/a} banned
+24h: $N_ACC logins, $FAILED failed, ${BANNED:-n/a} banned${SUDO_BY:+ · sudo: $SUDO_BY}
 Updates: $UPG ($SEC_UPG security) · Disk ${DISK}%"
-    # token passed via stdin config so it never appears in the process list
-    CODE=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" | \
-      curl -sS --max-time 20 --retry 3 --retry-delay 10 -o /dev/null -w '%{http_code}' -K - \
-        --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$MSG")
-    if [ "$CODE" != 200 ]; then
-      SEND_FAILED=1
-      echo "telegram send failed (HTTP $CODE); baseline not advanced, changes will be reported again" >&2
+    [ -n "$CVE_INFO" ] && msg+="
+CVEs: $CVE_INFO"
+    [ -n "$LYNIS_SCORE" ] && msg+=" · Lynis $LYNIS_SCORE"
+    w=$(digest); [ -n "$w" ] && msg+="
+$w"
+    msg+="
+kit $KIT_VERSION${KIT_HASH:+ ($KIT_HASH)}"
+    notify "$LEVEL" "$msg"; rc=$?
+    if [ $rc = 1 ]; then
+      SEND_FAILED=1; delivered=0
+      echo "notification failed on every channel; baseline not advanced, changes will be reported again" >&2
     fi
   fi
-fi
 
-# ---------- Advance the baseline only once the alert has gone out ----------
-if [ $SEND_FAILED = 0 ]; then
-  mv "$NEW_STATE" "$STATE_DIR/last.state"; trap - EXIT
-else
-  STATUS+=" (Telegram send FAILED; will re-report)"
-  echo "NOTE: Telegram send failed; baseline was not updated." >> "$REPORT"
-fi
-find "$LOG_DIR" -type f -name '*.txt' -mtime +"$KEEP_DAYS" -delete
+  # ---------- State: the baseline only moves once the alert has gone out ----------
+  if [ $delivered = 1 ]; then
+    if [ $FIRST_RUN = 1 ] || [ "$ACK_MODE" != manual ]; then
+      cp "$new" "$BASELINE"; rm -f "$PENDING_SINCE"
+    fi
+    mv "$new" "$CURRENT"
+  else
+    STATUS+=" (notification FAILED; will re-report)"
+    echo "NOTE: notification failed; state was not updated." >> "$report"
+  fi
+  trap - EXIT; rm -f "$new"
 
-# ---------- One-line status for the login banner ----------
-echo "Security audit $DAY: $STATUS  (see $REPORT)" > "$STATE_DIR/status"
-chmod 644 "$STATE_DIR/status"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$NOW" \
+    "$([ $FIRST_RUN = 1 ] && echo baseline || { [ "$LEVEL" = info ] && echo ok || echo attention; })" \
+    "$(wc -w <<<"$CHANGED")" "${#WARN[@]}" "${#CRIT[@]}" "$N_ACC" "$FAILED" "$N_SUDO" "$LYNIS_SCORE" >> "$HISTORY"
+  tail -n 400 "$HISTORY" > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"
+  find "$LOG_DIR" -type f -name '*.txt' -mtime +"$KEEP_DAYS" -delete
 
-# ---------- Dead-man's switch: ping only after a complete, delivered run ----------
-if [ $SEND_FAILED = 0 ] && [ "$NO_SEND" != 1 ] && [ -n "$HEALTHCHECK_URL" ]; then
-  printf 'url = "%s"\n' "$HEALTHCHECK_URL" |
-    curl -fsS --max-time 10 --retry 3 -o /dev/null -K - || echo "healthcheck ping failed" >&2
-fi
+  echo "Security audit $day: $STATUS  (see $report)" > "$STATUS_FILE"
+  chmod 644 "$STATUS_FILE"
+  write_json > "$STATE_DIR/latest.json"
 
-[ $SEND_FAILED = 0 ] || exit 1
-exit 0
+  if [ "$NO_SEND" != 1 ] && [ -n "$COLLECTOR_URL" ]; then
+    rc=$(_http -K <(printf 'url = %s\n' "$(cfg_quote "${COLLECTOR_URL%/}/ingest")"
+                    printf 'header = %s\n' "$(cfg_quote "Authorization: Bearer $COLLECTOR_TOKEN")") \
+      -H 'Content-Type: application/json' --data-binary "@$STATE_DIR/latest.json")
+    _sent collector "$rc" || true
+  fi
+  # Dead-man's switch: ping only after a complete, delivered run.
+  if [ $SEND_FAILED = 0 ] && [ "$NO_SEND" != 1 ] && [ -n "$HEALTHCHECK_URL" ]; then
+    rc=$(_http -K <(printf 'url = %s\n' "$(cfg_quote "$HEALTHCHECK_URL")"))
+    _sent healthcheck "$rc" || true
+  fi
+
+  [ $SEND_FAILED = 0 ] || exit 1
+  exit 0
+}
+
+cmd_status() {
+  need_root
+  cat "$STATUS_FILE" 2>/dev/null || echo "No audit has run yet."
+  if [ -f "$BASELINE" ] && [ -f "$CURRENT" ]; then
+    local p; p=$(changed_sections "$BASELINE" "$CURRENT")
+    if [ -n "$p" ]; then
+      echo "Unacknowledged changes in: $p (since $(date -u -d "@$(cat "$PENDING_SINCE" 2>/dev/null || date +%s)" '+%F %H:%M UTC'))"
+      echo "Review with 'sudo security-audit diff', accept with 'sudo security-audit ack [SECTION...]'."
+    else
+      echo "No unacknowledged changes."
+    fi
+  fi
+  echo "Mode: ACK_MODE=$ACK_MODE   Report: $LOG_DIR/latest.txt"
+}
+
+cmd_diff() {
+  need_root
+  [ -f "$BASELINE" ] && [ -f "$CURRENT" ] || die "no baseline yet: run security-audit first"
+  local d; d=$(pretty_diff "$BASELINE" "$CURRENT")
+  if [ -n "$d" ]; then echo "(- = in the baseline, + = now)"; echo "$d"; else echo "No changes since the baseline."; fi
+}
+
+cmd_ack() {
+  shift
+  need_root; lock
+  [ -f "$CURRENT" ] || die "nothing to acknowledge yet: run security-audit first"
+  local pending s tmp who
+  [ -f "$BASELINE" ] || cp "$CURRENT" "$BASELINE"
+  pending=$(changed_sections "$BASELINE" "$CURRENT")
+  [ -n "$pending" ] || { echo "No unacknowledged changes."; return 0; }
+  for s in "$@"; do
+    case " $pending " in *" $s "*) ;; *) die "section '$s' has no unacknowledged changes (pending: $pending)";; esac
+  done
+  tmp=$(mktemp "$STATE_DIR/ack.XXXXXX")
+  # shellcheck disable=SC2086  # section names are single words
+  if [ $# = 0 ]; then cp "$CURRENT" "$tmp"; set -- $pending
+  else merge_sections "$BASELINE" "$CURRENT" "$@" > "$tmp"; fi
+  mv "$tmp" "$BASELINE"
+  who=$(who_am_i)
+  echo "$(date -u +%FT%TZ) $who $*" >> "$ACK_LOG"
+  local left; left=$(changed_sections "$BASELINE" "$CURRENT")
+  [ -z "$left" ] && rm -f "$PENDING_SINCE"
+  echo "Security audit: $* acknowledged by $who at $(date -u '+%F %H:%M UTC')${left:+; still unacknowledged: $left}" > "$STATUS_FILE"
+  chmod 644 "$STATUS_FILE"
+  echo "Acknowledged: $*${left:+ (still unacknowledged: $left)}"
+  if [ "$NO_SEND" != 1 ]; then
+    kit_load_secrets
+    notify info "✅ $HOST: changes in $* acknowledged by $who${left:+ (still unacknowledged: $left)}" || true
+  fi
+}
+
+cmd_filewatch() {
+  need_root
+  case ${2:-} in --paths) watch_paths; return 0;; esac
+  mkdir -p "$STATE_DIR"
+  [ "${2:-}" = --init ] || sleep 2   # let related writes (useradd touches 4 files) settle
+  local new tmp changes p w
+  new=$(mktemp "$STATE_DIR/fw.XXXXXX")
+  watch_paths | while read -r p; do
+    if [ -d "$p" ]; then
+      find "$p" -maxdepth 1 -type f -exec sha256sum {} + 2>/dev/null
+      find "$p" -maxdepth 1 -type l -printf '%l  %p (link)\n' 2>/dev/null
+    elif [ -e "$p" ]; then sha256sum "$p"
+    fi
+  done | awk '{h=$1; $1=""; sub(/^ +/, ""); print $0 "\t" h}' | sort > "$new"
+  if [ ! -f "$FW_STATE" ] || [ "${2:-}" = --init ]; then mv "$new" "$FW_STATE"; echo "File watch state recorded."; return 0; fi
+  changes=$(awk -F'\t' 'NR==FNR{a[$1]=$2; next} {b[$1]=$2; if(!($1 in a)) print "added", $1; else if(a[$1]!=$2) print "modified", $1}
+                        END{for(k in a) if(!(k in b)) print "removed", k}' "$FW_STATE" "$new" | sort -k2)
+  mv "$new" "$FW_STATE"
+  [ -n "$changes" ] || return 0
+  local level=warn msg="👁 $HOST: watched files changed"
+  while read -r w p; do
+    msg+="
+• $p ($w)"
+    case $p in *authorized_keys*|/etc/sudoers*|/etc/ld.so.preload|/etc/pam.d/*) level=critical;; esac
+  done <<<"$changes"
+  echo "$msg"
+  if [ "$NO_SEND" != 1 ]; then kit_load_secrets; notify "$level" "$msg" || true; fi
+}
+
+cmd_apply() {
+  need_root
+  have systemctl || die "systemd is required"
+  kit_load_secrets
+  systemctl daemon-reload
+  if [ "$LOGIN_ALERTS" = yes ]; then
+    if [ -n "$(kit_channels)" ]; then
+      echo "==> Enabling SSH login alerts"
+      systemctl enable --quiet security-login-alert.service
+      systemctl restart security-login-alert.service   # restart picks up new settings and scripts
+    else
+      echo "==> LOGIN_ALERTS=yes but no notification channel is configured; login alerts not started"
+    fi
+  elif systemctl is-enabled --quiet security-login-alert.service 2>/dev/null; then
+    echo "==> Disabling SSH login alerts (LOGIN_ALERTS is not yes)"
+    systemctl disable --now --quiet security-login-alert.service
+  fi
+  if [ "$FILE_WATCH" = yes ]; then
+    echo "==> Enabling real-time file watch"
+    mkdir -p "${FW_DROPIN%/*}"
+    { echo "# Generated by 'security-audit apply' from the accounts on this server."
+      echo "[Path]"; watch_paths | sed 's/^/PathChanged=/'; } > "$FW_DROPIN"
+    chmod 644 "$FW_DROPIN"
+    systemctl daemon-reload
+    "$SELF" filewatch --init >/dev/null
+    systemctl enable --quiet security-file-watch.path
+    systemctl restart security-file-watch.path
+  elif [ -f "$FW_DROPIN" ] || systemctl is-enabled --quiet security-file-watch.path 2>/dev/null; then
+    echo "==> Disabling real-time file watch (FILE_WATCH is not yes)"
+    systemctl disable --now --quiet security-file-watch.path 2>/dev/null
+    rm -f "$FW_DROPIN"; rmdir "${FW_DROPIN%/*}" 2>/dev/null
+    systemctl daemon-reload
+  fi
+  return 0
+}
+
+case $CMD in
+  run) cmd_run;;
+  status) cmd_status;;
+  diff) cmd_diff;;
+  ack) cmd_ack "$@";;
+  filewatch) cmd_filewatch "$@";;
+  apply) cmd_apply;;
+  version|--version) echo "server-audit-kit $KIT_VERSION";;
+  -h|--help|help) sed -n '2,16p' "$SELF" | sed 's/^# \{0,1\}//';;
+  *) die "unknown command '$CMD' (try: security-audit help)";;
+esac
