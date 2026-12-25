@@ -127,7 +127,7 @@ Every other setting is read fresh on the next run. Every setting has a default, 
 | `TLS_CERTS` | `auto` | Certificates to check for expiry. `auto` finds Let's Encrypt certificates; add file paths after it. |
 | `TLS_HOSTS` | empty | Live endpoints to check, e.g. `"example.com:443"`. |
 | `TLS_WARN_DAYS` | `21` | Warn when a certificate expires within this many days. |
-| `LYNIS`, `RKHUNTER`, `CHKROOTKIT` | `no` | Run these tools during the audit if installed (`apt install lynis rkhunter chkrootkit`). rkhunter needs `sudo rkhunter --propupd` once first. If `debsecan` (Debian) or `pro` (Ubuntu) is installed, a CVE count is added automatically. |
+| `LYNIS`, `RKHUNTER`, `CHKROOTKIT` | `no` | Run these tools during the audit if installed (`apt install lynis rkhunter chkrootkit`). rkhunter needs `sudo rkhunter --propupd` once first. To cut false positives, a chkrootkit hit only counts if the flagged program, or the process behind a BPFDoor or packet-sniffer hit (judged by its real executable, never its name), is not an unmodified file from a package (`dpkg --verify`); rkhunter's PermitRootLogin warning is skipped when `sshd -T` says `permitrootlogin no`. Skipped hits are listed in the report. If `debsecan` (Debian) or `pro` (Ubuntu) is installed, a CVE count is added automatically. |
 | `LOGIN_ALERTS` | `no` | `yes` turns on [real-time alerts](#real-time-alerts). Run `security-audit apply` after changing it. |
 | `ALERT_NEW_IP` | `yes` | Flag a login from an IP that user has never logged in from. |
 | `ALERT_HOURS` | empty | Usual login hours (UTC), e.g. `"07-20"`. Logins outside them are flagged. |
@@ -229,7 +229,7 @@ The package installs to `/usr/sbin` and `/usr/lib/server-audit-kit`, with `audit
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py'      # collector unit tests
-tests/matrix.sh                                          # end-to-end tests on Ubuntu 20.04-24.04, Debian 12-13 (Docker)
+tests/matrix.sh                                          # end-to-end tests on Ubuntu 20.04-26.04, Debian 12-13 (Docker)
 docker run --rm -v "$PWD:/src:ro" debian:12 bash /src/tests/deb-test.sh
 ```
 

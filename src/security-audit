@@ -40,6 +40,24 @@ kit_load_config
 umask 077
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Is this program (a command name or a path) an unmodified file of an installed package?
+# Prints the package name on success. Used to sort out rootkit-scanner false positives.
+pkg_file_ok() {
+  local p=$1 real cand pkg=""
+  case $p in /*) ;; *) p=$(type -P "$p") || return 1;; esac
+  real=$(readlink -f "$p" 2>/dev/null) || return 1
+  # dpkg knows each file by the path its package ships, which on merged-/usr systems may be
+  # /bin/x for what is now /usr/bin/x (or the reverse).
+  for cand in "$real" "$p" "${real#/usr}" "/usr$real"; do
+    pkg=$(dpkg -S "$cand" 2>/dev/null | grep -v '^diversion' | head -n 1 | cut -d: -f1 | cut -d, -f1)
+    [ -n "$pkg" ] && break
+  done
+  [ -n "$pkg" ] || return 1
+  dpkg --verify "$pkg" 2>/dev/null |
+    awk -v a="${real##*/}" -v b="${p##*/}" '{n=$NF; sub(/.*\//, "", n)} n==a || n==b {bad=1} END {exit bad}' || return 1
+  echo "$pkg"
+}
 sec() { echo "### $1"; }
 die() { echo "security-audit: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root: sudo security-audit $CMD"; }
@@ -258,7 +276,10 @@ collect() {
     DOCKER_OK=1
     DOCKER_PS=$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' 2>/dev/null)
     DOCKER_INSPECT=$(docker ps -q 2>/dev/null | xargs -r docker inspect --format \
-      '{{.Name}}|{{.Config.Image}}|{{.Image}}|{{.HostConfig.Privileged}}|{{.Config.User}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null)
+      '{{.Name}}|{{.Config.Image}}|{{.Image}}|{{.HostConfig.Privileged}}|{{.Config.User}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Source}} {{end}}' 2>/dev/null |
+      # Swarm names containers SERVICE.SLOT.TASKID and the task ID changes on every restart
+      # or redeploy; drop it so a restart of the same image is not reported as a change.
+      sed -E 's/^([^|]*)\.[0-9a-z]{25}\|/\1|/')
   fi
 
   # Processes: programs deleted from disk, run from temp dirs, or fileless (memfd).
@@ -336,14 +357,45 @@ optional_tools() {
     if have rkhunter; then
       RK_OUT=$(rkhunter --check --skip-keypress --report-warnings-only --nocolors 2>&1 | grep -v '^$')
       n=$(grep -c '^Warning:' <<<"$RK_OUT")
+      # rkhunter reads only /etc/ssh/sshd_config, not sshd_config.d/. Trust the effective setting.
+      if grep -q "^Warning: The SSH configuration option 'PermitRootLogin' has not been set" <<<"$RK_OUT" &&
+         grep -qx 'permitrootlogin no' <<<"$SSHD_T"; then
+        n=$((n - 1))
+        RK_OUT="(not counted: the PermitRootLogin warning; sshd -T says permitrootlogin no)"$'\n'"$RK_OUT"
+      fi
       [ "$n" -gt 0 ] && CRIT+=("rkhunter reported $n warning(s) (see report)")
     else WARN+=("RKHUNTER=yes but rkhunter is not installed (apt install rkhunter)"); fi
   fi
   if [ "$CHKROOTKIT" = yes ]; then
     if have chkrootkit; then
       CHK_OUT=$(chkrootkit -q 2>&1 | grep -v '^$')
-      n=$(grep -c 'INFECTED' <<<"$CHK_OUT")
-      [ "$n" -gt 0 ] && CRIT+=("chkrootkit reported $n infection(s) (see report)")
+      # chkrootkit matches strings inside binaries, which misfires on rebuilt tools such as the Rust
+      # coreutils in Ubuntu 25.10+. A flagged program that still matches its package checksum
+      # (dpkg --verify) is a note; one that doesn't, or belongs to no package, stays critical.
+      local cmd pid exe pkg real_n=0 fp=() proc_fp=()
+      while read -r cmd; do
+        [ -n "$cmd" ] || continue
+        if pkg=$(pkg_file_ok "$cmd"); then fp+=("$cmd ($pkg)"); else real_n=$((real_n + 1)); fi
+      done < <(sed -n "s/^Checking \`\([^']*\)'.*INFECTED.*/\1/p" <<<"$CHK_OUT")
+      [ "$real_n" -gt 0 ] && CRIT+=("chkrootkit reported $real_n infection(s) (see report)")
+      # The BPFDoor and packet-sniffer checks flag any process holding a raw packet socket
+      # (DHCP clients, systemd-networkd, Docker, ...). Judge the process by its real executable
+      # (/proc/PID/exe), never by the name chkrootkit prints: a hit is a note only if that file
+      # belongs to a package and is unmodified; otherwise it is a warning.
+      local what
+      while read -r pid what; do
+        [ -n "$pid" ] || continue
+        exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null)
+        if [ -n "$exe" ] && pkg=$(pkg_file_ok "$exe"); then proc_fp+=("$what: pid $pid $exe ($pkg)")
+        else WARN+=("chkrootkit: possible $what in pid $pid (${exe:-process gone}); see report"); fi
+      done < <(awk '/BPFDoor/ {f=1; next}
+                    f && /^\/proc\/[0-9]+\/stack/ {split($0, a, "/"); print a[3], "BPFDoor backdoor"; next}
+                    {f=0}
+                    /PACKET SNIFFER/ {s=$0; while (match(s, /\[[0-9]+\]/)) {print substr(s, RSTART+1, RLENGTH-2), "packet sniffer"; s=substr(s, RSTART+RLENGTH)}}' <<<"$CHK_OUT" | sort -u)
+      [ ${#proc_fp[@]} -gt 0 ] &&
+        CHK_OUT="(not counted, packaged and unmodified per dpkg --verify: $(printf '%s; ' "${proc_fp[@]}"))"$'\n'"$CHK_OUT"
+      [ ${#fp[@]} -gt 0 ] &&
+        CHK_OUT="(not counted: ${fp[*]} flagged INFECTED but unmodified per dpkg --verify; likely false positives)"$'\n'"$CHK_OUT"
     else WARN+=("CHKROOTKIT=yes but chkrootkit is not installed (apt install chkrootkit)"); fi
   fi
   if have debsecan; then

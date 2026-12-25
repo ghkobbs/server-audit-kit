@@ -5,7 +5,7 @@
 #   DOCKER_ARGS="--network host" tests/matrix.sh   when container DNS is broken
 set -u
 cd "$(dirname "$0")/.." || exit 2
-IMAGES=${*:-ubuntu:20.04 ubuntu:22.04 ubuntu:24.04 debian:12 debian:13}
+IMAGES=${*:-ubuntu:20.04 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13}
 fail=0
 for img in $IMAGES; do
   echo "######## $img"
